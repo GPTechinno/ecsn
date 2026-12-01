@@ -1,9 +1,9 @@
-//! The ECSN node on an STM32H747I-DISCO (Cortex-M7 core): 400 MHz, the 32 MB SDRAM as the heap,
-//! Ethernet with DHCP, then the node of `ecsn`: a connection to a Utreexo bridge (the configured
-//! peer first, others the node learns of after it), a few to ordinary peers for new blocks and
-//! addresses, each reconnecting to another address when it ends, and the network's DNS seeds. The
-//! chain is kept on the 128 MB QSPI flash, formatted at the first start (which erases what the
-//! flash holds, in a few minutes).
+//! The ECSN node on an STM32H747I-DISCO (Cortex-M7 core): 400 MHz, the 32 MB SDRAM as the heap, the
+//! stack in the DTCM (its use logged as it grows), Ethernet with DHCP, then the node of `ecsn`: a
+//! connection to a Utreexo bridge (the configured peer first, others the node learns of after it),
+//! a few to ordinary peers for new blocks and addresses, each reconnecting to another address when
+//! it ends, and the network's DNS seeds. The chain is kept on the 128 MB QSPI flash, formatted at
+//! the first start (which erases what the flash holds, in a few minutes).
 //!
 //! Set at build time:
 //! - `ECSN_PEER` (required): the bridge tried first, `ip:port`, for example `192.168.1.10:18444`;
@@ -58,6 +58,7 @@ mod mpu;
 mod qspi;
 mod screen;
 mod sdram;
+mod stack;
 mod text;
 
 use alloc::format;
@@ -862,6 +863,7 @@ async fn follow<S: ChainStore>(
         let mut longest = Duration::from_ticks(0);
         let mut heap_peak = 0;
         let mut smallest_largest = usize::MAX;
+        let mut stack_peak = 0;
         let mut last = Instant::now();
         let mut book_saved = (node.book_changes(), Instant::now());
         loop {
@@ -918,6 +920,16 @@ async fn follow<S: ChainStore>(
                     HEAP.allocated() >> 10,
                     free >> 10,
                     largest >> 10
+                );
+            }
+            // the stack's deepest use as it grows by a KB
+            let stack_used = stack::used();
+            if stack_used >= stack_peak + 1024 {
+                stack_peak = stack_used;
+                info!(
+                    "stack: {=usize} KB used at most, of {=usize} KB",
+                    stack_used >> 10,
+                    stack::size() >> 10
                 );
             }
         }

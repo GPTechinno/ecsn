@@ -48,7 +48,7 @@ critical-section = "1.2"
 static_cell = "2.1"
 
 cortex-m = { version = "0.7.7", features = ["inline-asm", "critical-section-single-core"] }
-cortex-m-rt = "0.7.7"
+cortex-m-rt = { version = "0.7.7", features = ["paint-stack"] }
 defmt = "1.0"
 defmt-rtt = "1.0"
 panic-probe = { version = "1.0", features = ["print-defmt"] }

@@ -2,9 +2,15 @@
 MEMORY
 {
     FLASH  : ORIGIN = 0x08000000, LENGTH = 1024K /* bank 1 */
+    DTCM   : ORIGIN = 0x20000000, LENGTH = 128K
     RAM    : ORIGIN = 0x24000000, LENGTH = 512K  /* AXI SRAM */
     RAM_D3 : ORIGIN = 0x38000000, LENGTH = 64K   /* SRAM4 */
 }
+
+/* The stack in the DTCM: no wait state, no cache needed, and below it nothing, so an overflow
+   faults. No DMA but the MDMA reaches the DTCM: no buffer a DMA reads or writes is on the stack. */
+_stack_start = ORIGIN(DTCM) + LENGTH(DTCM);
+_stack_end = ORIGIN(DTCM);
 
 SECTIONS
 {
