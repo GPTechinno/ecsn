@@ -61,7 +61,15 @@ client's IP in `CF-Connecting-IP` but not its source port. A Worker also cannot 
 
 ```sh
 ecsn-host --key a.key --show-key                           # creates a.key, prints its public key
-ecsn-host --key a.key --partner <b's key> --coordinator <server>:8335
+ecsn-host --network bitcoin --key a.key --partner <b's key> --coordinator <server>:8335
 ```
+
+The coordinator and both clients must be on the same network (`ecsn-host` is on regtest by
+default): the v2 transport keys its garbage terminator with the network's magic, so a mismatch
+shows as a handshake that never ends.
+
+`just punch-netns` runs the coordinator and two such clients behind real Linux NATs (masquerade, and
+a firewall that drops what comes in unasked), in network namespaces without root: a NAT each
+(`two`), or both behind one (`same`).
 
 `punch-test` is the same client on NUCLEO-H743ZI2 and NUCLEO-F767ZI boards (`just punch-test`).

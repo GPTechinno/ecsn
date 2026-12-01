@@ -14,6 +14,7 @@
 #   just flash signet                    on a board, through its ST-LINK (probe-rs)
 #   just rendezvous                      the hole-punching coordinator for a server
 #   just punch-test f767                 the hole-punching test on a NUCLEO board
+#   just punch-netns same                hole punching through Linux NATs in namespaces
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
@@ -75,3 +76,8 @@ punch-test board="h743":
     devenv shell -- bash -c "cd punch-test \
         && cargo build --release --no-default-features --features {{ board }} --target-dir target/{{ board }} \
         && probe-rs run --chip $chip target/{{ board }}/thumbv7em-none-eabihf/release/ecsn-punch-test"
+
+# Hole punching between two `ecsn-host` behind real Linux NATs in network namespaces, without root:
+# `mode` two (a NAT each) or same (one NAT), for `seconds`.
+punch-netns mode="two" seconds="35":
+    devenv shell -- bash -c 'cargo build -p ecsn-host -p ecsn-rendezvous && ecsn-rendezvous/netns-test.sh {{ mode }} {{ seconds }}'

@@ -152,7 +152,8 @@ impl Client<'_> {
         let version = match select(setup, clock.sleep(HANDSHAKE_TIMEOUT)).await {
             Either::First(Ok(version)) => version,
             Either::First(Err(why)) => return why,
-            Either::Second(()) => return "no handshake in time",
+            // a coordinator on another network never finds our garbage terminator
+            Either::Second(()) => return "no handshake in time (on another network?)",
         };
         if version.services & NODE_RENDEZVOUS == 0 {
             return "it coordinates no hole punching";
