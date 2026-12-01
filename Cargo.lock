@@ -398,6 +398,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ecsn-rendezvous"
+version = "0.1.0"
+dependencies = [
+ "bip324",
+ "bitcoin",
+ "clap",
+ "ecsn",
+ "embedded-io-adapters",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ecsn-replay"
 version = "0.1.0"
 dependencies = [

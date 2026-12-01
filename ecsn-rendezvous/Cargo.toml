@@ -1,0 +1,19 @@
+[package]
+name = "ecsn-rendezvous"
+description = "A hole-punching coordinator alone, castor's `--rendezvous` without the bridge: the same messages over the v2 transport, to run on a server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+ecsn.workspace = true
+bitcoin = { workspace = true, features = ["std"] }
+bip324 = { workspace = true }
+embedded-io-adapters = { version = "0.7", features = ["tokio-1"] }
+tokio = { version = "1", features = ["rt", "net", "macros", "time", "sync"] }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
