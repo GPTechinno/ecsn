@@ -1,0 +1,15 @@
+[target.thumbv7em-none-eabihf]
+# the NUCLEO-H743ZI2 through its ST-LINK; the `disco` build runs in ecsn-emu-disco (`--elf`)
+runner = [
+  "probe-rs",
+  "run",
+  "--chip",
+  "STM32H743ZITx",
+  "--log-format={{t:dimmed} [{L:bold}]} {s}",
+]
+
+[build]
+target = "thumbv7em-none-eabihf"
+
+[env]
+DEFMT_LOG = "info"

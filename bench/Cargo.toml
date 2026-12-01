@@ -1,0 +1,57 @@
+[package]
+name = "ecsn-bench"
+description = "The costs of ECSN's work on a Cortex-M7, in core cycles: on a NUCLEO-H743ZI2 (`nucleo`, the default) or the emulated STM32H747I-DISCO (`disco`)"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Georges Palauqui <g.palauqui@gptechinno.com>"]
+publish = false
+
+[dependencies]
+cortex-m = { version = "0.7.7", features = ["inline-asm", "critical-section-single-core"] }
+cortex-m-rt = "0.7.7"
+critical-section = "1"
+defmt = "1.0"
+defmt-rtt = "1.0"
+panic-probe = { version = "1.0", features = ["print-defmt"] }
+embassy-stm32 = { version = "0.6.0", features = ["defmt", "unstable-pac"] }
+rlsf = { version = "0.2.3", features = ["unstable"] }
+# the firmware's hashes, their compressions behind symbols it provides (see `main.rs`)
+bitcoin_hashes = { version = "0.14.101", default-features = false, features = ["sha256-extern"] }
+bitcoin_hashes_1 = { package = "bitcoin_hashes", version = "1.1", default-features = false, features = ["sha512-extern"] }
+rustreexo = { version = "0.7.0", default-features = false }
+chacha20-poly1305 = { version = "0.1.2", default-features = false }
+
+[build-dependencies]
+# with std, to make the accumulator and proof measured
+rustreexo = "0.7.0"
+
+[features]
+default = ["nucleo"]
+# the NUCLEO-H743ZI2: its STM32H743ZI from the HSI
+nucleo = ["embassy-stm32/stm32h743zi"]
+# the STM32H747I-DISCO's Cortex-M7 as the firmware sets it up, for ecsn-emu-disco
+disco = ["embassy-stm32/stm32h747xi-cm7"]
+
+[profile.dev]
+opt-level = "s"
+
+# the firmware's
+[profile.release]
+codegen-units = 1
+debug = 2
+incremental = false
+lto = "fat"
+opt-level = "s"
+
+[profile.release.package.chacha20-poly1305]
+opt-level = 3
+
+[profile.release.package.bitcoin_hashes]
+opt-level = 3
+
+# the firmware's, for the same code
+[patch.crates-io]
+bitcoin_hashes = { git = "https://github.com/GPTechinno/rust-bitcoin", branch = "hashes-sha256-extern" }
+bitcoin_hashes_1 = { package = "bitcoin_hashes", git = "https://github.com/GPTechinno/rust-bitcoin", branch = "hashes-1.1-sha512-extern" }
+rustreexo = { git = "https://github.com/GPTechinno/rustreexo", branch = "proof-memory" }

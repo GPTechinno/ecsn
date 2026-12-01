@@ -1,3 +1,4 @@
 /target
 /firmware/target
 /ecsn-emu-disco/target
+/bench/target

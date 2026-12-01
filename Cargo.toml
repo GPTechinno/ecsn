@@ -2,9 +2,10 @@
 resolver = "2"
 members = ["ecsn", "ecsn-consensus", "ecsn-host", "ecsn-regtest", "ecsn-mempool", "ecsn-replay"]
 # The firmware targets thumbv7em-none-eabihf with its own profile, runner and lockfile (see
-# firmware/.cargo/config.toml), so it is built from its own directory, outside of this host workspace.
+# firmware/.cargo/config.toml), so it is built from its own directory, outside of this host workspace;
+# bench, its benchmarks for a NUCLEO-H743ZI2 or the emulated board, the same.
 # ecsn-emu-disco builds with the nightly Rust of BLIT, its window (see ecsn-emu-disco/rust-toolchain.toml).
-exclude = ["firmware", "ecsn-emu-disco"]
+exclude = ["firmware", "ecsn-emu-disco", "bench"]
 
 [workspace.package]
 version = "0.1.0"
