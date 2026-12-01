@@ -19,9 +19,10 @@
 //!   while the next comes (each is held in RAM until validated, a few megabytes on mainnet, and
 //!   fewer are asked for when the heap has not room for them);
 //! - `ECSN_MEMPOOL`: the most unconfirmed transactions the mempool holds once synced, MB of their
-//!   serialized bytes (about 2.5 times that of RAM; 4 is a fair size), none by default; the bridge
-//!   relays them with their Utreexo proofs, and none is asked for while the heap is short. A
-//!   utreexod 0.5.1 bridge changes its own copy of each transaction it relays this way;
+//!   serialized bytes (about 1.5 times that of RAM, taken at the start; 4 is a fair size), none by
+//!   default; the bridge relays them with their Utreexo proofs, and none is asked for while the
+//!   heap is short. A utreexod 0.5.1 bridge changes its own copy of each transaction it relays
+//!   this way;
 //! - `ECSN_LOG`: the most detailed log level of the node (`info` by default);
 //! - `ECSN_NTP`: the SNTP server, a name or an IPv4 address, `pool.ntp.org` by default.
 //!

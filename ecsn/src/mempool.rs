@@ -6,21 +6,28 @@
 //!
 //! A transaction checked stays valid until a block confirms it or spends one of the outputs it
 //! spends, which the block's inputs tell, so its proof is not kept. A block that does not follow
-//! the tip they were checked against (a reorganisation) empties the mempool. The indexes use short
-//! keyed ids in B-trees: small allocations only, none growing into a large table. Beyond its cap
-//! (the transactions' serialized bytes) the lowest fee rates leave first, with what spends from
-//! them.
+//! the tip they were checked against (a reorganisation) empties the mempool. Beyond its cap (the
+//! transactions' serialized bytes), or when its tables are full, the lowest fee rates leave first,
+//! with what spends from them.
+//!
+//! Its memory is taken once, when it is made, and never grows, so that it does not cut up the
+//! heap: the transactions are kept serialized in one arena, a journal of records compacted in
+//! place, and the indexes are tables of fixed-size records, open-addressed by short keyed ids.
 //!
 //! A transaction spending an unconfirmed output of a transaction not held (an orphan) waits aside,
 //! unchecked, until that one comes, and at most until the next block: [`Reject::Orphan`] names
 //! the transactions it waits for.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 
+use bitcoin::consensus::encode::{deserialize, Encodable};
 use bitcoin::hashes::{siphash24, Hash};
-use bitcoin::{absolute, transaction, Block, BlockHash, OutPoint, Transaction, TxOut, Txid};
+use bitcoin::{
+    absolute, transaction, Amount, Block, BlockHash, ScriptBuf, Transaction, TxOut, Txid,
+};
 use floresta_chain::proof_util::process_proof;
 use floresta_chain::pruned_utreexo::consensus::{Consensus, LockTimeCutoff};
 use floresta_chain::{BlockchainError, BlockchainInterface, ChainState, ChainStore, UtxoData};
@@ -62,11 +69,10 @@ impl From<BlockchainError> for Reject {
     }
 }
 
-/// A transaction held.
-#[derive(Debug)]
+/// A transaction held, as [`Mempool::get`] tells it; [`Mempool::transaction`] gives the
+/// transaction.
+#[derive(Clone, Copy, Debug)]
 pub struct Entry {
-    pub tx: Transaction,
-    pub txid: Txid,
     /// Satoshis.
     pub fee: u64,
     pub vsize: u64,
@@ -94,17 +100,173 @@ pub struct MempoolStats {
 const ORPHANS: usize = 100;
 const ORPHAN_BYTES: usize = 500_000;
 
+/// The arena's room beyond the cap, for dead records and headers: an eighth of the cap.
+const SLACK_DIVISOR: usize = 8;
+/// A record's header in the arena: the transaction's short id and its length.
+const HEADER: usize = 12;
+/// Serialized bytes of the cap for each slot of the transactions' table, and of the outputs
+/// spent's: a table fills before the cap when transactions average less than this, its load
+/// limit counted.
+const BYTES_A_TX_SLOT: usize = 192;
+const BYTES_A_SPENT_SLOT: usize = 128;
+/// The most a table is filled, in hundredths of its slots.
+const MAX_LOAD: usize = 90;
+/// The fewest slots a table has.
+const MIN_SLOTS: usize = 64;
+
+/// A table of `u64` keys, open-addressed (a key of 0 marks an empty slot, so 0 is taken as 1),
+/// probed linearly, a deletion shifting back the slots after it; its slots allocated once.
+struct Table<V: Copy + Default> {
+    slots: Vec<(u64, V)>,
+    len: usize,
+    max: usize,
+}
+
+fn table_key(k: u64) -> u64 {
+    k.max(1)
+}
+
+impl<V: Copy + Default> Table<V> {
+    fn new(slots: usize) -> Self {
+        let slots = slots.max(MIN_SLOTS);
+        Self {
+            slots: vec![(0, V::default()); slots],
+            len: 0,
+            max: slots * MAX_LOAD / 100,
+        }
+    }
+
+    fn home(&self, k: u64) -> usize {
+        ((u128::from(k) * self.slots.len() as u128) >> 64) as usize
+    }
+
+    fn next(&self, i: usize) -> usize {
+        if i + 1 == self.slots.len() {
+            0
+        } else {
+            i + 1
+        }
+    }
+
+    fn find(&self, k: u64) -> Option<usize> {
+        let k = table_key(k);
+        let mut i = self.home(k);
+        loop {
+            match self.slots[i].0 {
+                0 => return None,
+                found if found == k => return Some(i),
+                _ => i = self.next(i),
+            }
+        }
+    }
+
+    fn get(&self, k: u64) -> Option<V> {
+        self.find(k).map(|i| self.slots[i].1)
+    }
+
+    fn get_mut(&mut self, k: u64) -> Option<&mut V> {
+        self.find(k).map(|i| &mut self.slots[i].1)
+    }
+
+    /// Whether `n` more keys fit under the load limit.
+    fn room(&self, n: usize) -> bool {
+        self.len + n <= self.max
+    }
+
+    /// Sets `k` to `v`. A new key needs [`Table::room`].
+    fn insert(&mut self, k: u64, v: V) {
+        let k = table_key(k);
+        let mut i = self.home(k);
+        loop {
+            match self.slots[i].0 {
+                0 => {
+                    debug_assert!(self.len < self.max, "a table filled beyond its load");
+                    self.slots[i] = (k, v);
+                    self.len += 1;
+                    return;
+                }
+                found if found == k => {
+                    self.slots[i].1 = v;
+                    return;
+                }
+                _ => i = self.next(i),
+            }
+        }
+    }
+
+    fn remove(&mut self, k: u64) -> Option<V> {
+        let mut i = self.find(k)?;
+        let value = self.slots[i].1;
+        // the slots after it that could have been placed here move back
+        let mut j = i;
+        loop {
+            j = self.next(j);
+            let (kj, _) = self.slots[j];
+            if kj == 0 {
+                break;
+            }
+            let h = self.home(kj);
+            let movable = if i <= j {
+                h <= i || h > j
+            } else {
+                h <= i && h > j
+            };
+            if movable {
+                self.slots[i] = self.slots[j];
+                i = j;
+            }
+        }
+        self.slots[i] = (0, V::default());
+        self.len -= 1;
+        Some(value)
+    }
+
+    fn clear(&mut self) {
+        self.slots.fill((0, V::default()));
+        self.len = 0;
+    }
+}
+
+/// A transaction held, in the transactions' table.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    /// Satoshis.
+    fee: u64,
+    /// Its record's place in the arena.
+    offset: u32,
+    /// Its serialized size.
+    size: u32,
+    vsize: u32,
+    outputs: u32,
+}
+
+impl Held {
+    /// Satoshis per 1,000 vbytes.
+    fn rate(&self) -> u64 {
+        self.fee * 1000 / u64::from(self.vsize).max(1)
+    }
+}
+
 pub struct Mempool {
     /// The keys of the short ids.
     k0: u64,
     k1: u64,
     /// The most serialized bytes held.
     cap: usize,
-    txs: BTreeMap<u64, Entry>,
-    /// The transaction spending an output, by their short ids.
-    spent: BTreeMap<u64, u64>,
-    /// By fee rate, the lowest first.
-    by_rate: BTreeSet<(u64, u64)>,
+    /// The transactions, serialized: records of a short id (8 bytes), a length (4 bytes) and the
+    /// bytes. A record whose transaction left, or was held again elsewhere, is dead until the next
+    /// compaction. Its capacity never changes.
+    arena: Vec<u8>,
+    /// The bytes of the dead records.
+    dead: usize,
+    txs: Table<Held>,
+    /// The transaction spending an output, keyed by the short id of the output's transaction and
+    /// the output's index, so that what spends from a transaction is found from its short id.
+    spent: Table<u64>,
+    /// Short ids by fee rate, the lowest first. Entries of transactions gone stay until they
+    /// come to the top, which is always a transaction held.
+    by_rate: BinaryHeap<Reverse<(u64, u64)>>,
+    by_rate_cap: usize,
     bytes: usize,
     fees: u64,
     /// The block the transactions were checked on top of.
@@ -118,15 +280,20 @@ pub struct Mempool {
 }
 
 impl Mempool {
-    /// An empty mempool holding up to `cap` serialized bytes; `seed` keys its short ids.
+    /// An empty mempool holding up to `cap` serialized bytes, its memory taken now (about 1.5
+    /// times `cap`); `seed` keys its short ids.
     pub fn new(cap: usize, seed: u64) -> Self {
+        let tx_slots = (cap / BYTES_A_TX_SLOT).max(MIN_SLOTS);
         Self {
             k0: seed,
             k1: seed.rotate_left(32) ^ 0x6d65_6d70_6f6f_6c00,
             cap,
-            txs: BTreeMap::new(),
-            spent: BTreeMap::new(),
-            by_rate: BTreeSet::new(),
+            arena: Vec::with_capacity(cap + cap / SLACK_DIVISOR),
+            dead: 0,
+            txs: Table::new(tx_slots),
+            spent: Table::new(cap / BYTES_A_SPENT_SLOT),
+            by_rate: BinaryHeap::with_capacity(tx_slots),
+            by_rate_cap: tx_slots,
             bytes: 0,
             fees: 0,
             tip: None,
@@ -147,31 +314,58 @@ impl Mempool {
         siphash24::Hash::hash_with_keys(self.k0, self.k1, bytes).as_u64()
     }
 
-    fn short_txid(&self, txid: &Txid) -> u64 {
-        self.short(txid.as_byte_array())
+    fn short_txid(&self, txid: &[u8; 32]) -> u64 {
+        self.short(txid)
     }
 
-    fn short_outpoint(&self, outpoint: &OutPoint) -> u64 {
-        let mut bytes = [0; 36];
-        bytes[..32].copy_from_slice(outpoint.txid.as_byte_array());
-        bytes[32..].copy_from_slice(&outpoint.vout.to_le_bytes());
+    /// The key of output `vout` of the transaction of short id `id`.
+    fn output_key(&self, id: u64, vout: u32) -> u64 {
+        let mut bytes = [0; 12];
+        bytes[..8].copy_from_slice(&id.to_le_bytes());
+        bytes[8..].copy_from_slice(&vout.to_le_bytes());
         self.short(&bytes)
     }
 
-    pub fn contains(&self, txid: &Txid) -> bool {
-        self.txs.contains_key(&self.short_txid(txid))
+    /// The key of the output `txid`:`vout`.
+    fn outpoint_key(&self, txid: &Txid, vout: u32) -> u64 {
+        self.output_key(self.short_txid(txid.as_byte_array()), vout)
     }
 
-    pub fn get(&self, txid: &Txid) -> Option<&Entry> {
-        self.txs.get(&self.short_txid(txid))
+    /// The serialized bytes of a transaction held.
+    fn record(&self, held: &Held) -> &[u8] {
+        let start = held.offset as usize + HEADER;
+        &self.arena[start..start + held.size as usize]
+    }
+
+    pub fn contains(&self, txid: &Txid) -> bool {
+        self.txs
+            .get(self.short_txid(txid.as_byte_array()))
+            .is_some()
+    }
+
+    pub fn get(&self, txid: &Txid) -> Option<Entry> {
+        self.txs
+            .get(self.short_txid(txid.as_byte_array()))
+            .map(|held| Entry {
+                fee: held.fee,
+                vsize: held.vsize.into(),
+                size: held.size as usize,
+                rate: held.rate(),
+            })
+    }
+
+    /// A transaction held, decoded from its bytes.
+    pub fn transaction(&self, txid: &Txid) -> Option<Transaction> {
+        let held = self.txs.get(self.short_txid(txid.as_byte_array()))?;
+        deserialize(self.record(&held)).ok()
     }
 
     pub fn stats(&self) -> MempoolStats {
         MempoolStats {
-            transactions: self.txs.len(),
+            transactions: self.txs.len,
             bytes: self.bytes,
             fees: self.fees,
-            min_rate: self.by_rate.first().map_or(0, |(rate, _)| *rate),
+            min_rate: self.by_rate.peek().map_or(0, |Reverse((rate, _))| *rate),
             orphans: self.orphans.len(),
         }
     }
@@ -224,8 +418,8 @@ impl Mempool {
             return Err(Reject::Malformed);
         }
         let txid = utx.tx.compute_txid();
-        let id = self.short_txid(&txid);
-        if self.txs.contains_key(&id) {
+        let id = self.short_txid(txid.as_byte_array());
+        if self.txs.get(id).is_some() {
             return Err(Reject::Known);
         }
         let tip = chain.get_validation_index()?;
@@ -248,7 +442,7 @@ impl Mempool {
             .filter(|(_, u)| **u)
         {
             let parent = input.previous_output.txid;
-            if !self.txs.contains_key(&self.short_txid(&parent)) && !parents.contains(&parent) {
+            if !self.contains(&parent) && !parents.contains(&parent) {
                 parents.push(parent);
             }
         }
@@ -306,22 +500,18 @@ impl Mempool {
             }
         }
 
-        // the unconfirmed inputs: outputs of transactions held
+        // the unconfirmed inputs: outputs of transactions held, read from their bytes
         for (input, _) in tx.input.iter().zip(&unconfirmed).filter(|(_, u)| **u) {
             let prevout = input.previous_output;
             let parent = self
                 .txs
-                .get(&self.short_txid(&prevout.txid))
+                .get(self.short_txid(prevout.txid.as_byte_array()))
                 .ok_or(Reject::Malformed)?;
-            let txout = parent
-                .tx
-                .output
-                .get(prevout.vout as usize)
-                .ok_or(Reject::Malformed)?;
+            let txout = output_at(self.record(&parent), prevout.vout).ok_or(Reject::Malformed)?;
             utxos.insert(
                 prevout,
                 UtxoData {
-                    txout: txout.clone(),
+                    txout,
                     is_coinbase: false,
                     creation_height: height,
                     creation_time: mtp,
@@ -358,24 +548,35 @@ impl Mempool {
         self.hold(tx, txid, id, fee)
     }
 
+    /// The lowest fee rate held, and that transaction.
+    fn lowest(&self) -> Option<(u64, u64)> {
+        self.by_rate.peek().map(|Reverse(top)| *top)
+    }
+
     /// Holds `tx`, checked, which pays `fee`: in place of the transactions it conflicts with if
-    /// it pays more, then under the cap.
+    /// it pays more, then under the cap and the tables' room, the lowest rates leaving.
     fn hold(&mut self, tx: Transaction, txid: Txid, id: u64, fee: u64) -> Result<Txid, Reject> {
         let vsize = tx.vsize() as u64;
         let size = tx.total_size();
         let rate = fee * 1000 / vsize.max(1);
+        let keys: Vec<u64> = tx
+            .input
+            .iter()
+            .map(|input| self.outpoint_key(&input.previous_output.txid, input.previous_output.vout))
+            .collect();
 
         // conflicts: replaced if it pays more than them and what spends from them, in all and
         // per vbyte
         let mut gone = BTreeSet::new();
-        for input in &tx.input {
-            if let Some(other) = self.spent.get(&self.short_outpoint(&input.previous_output)) {
-                self.descendants(*other, &mut gone);
+        for k in &keys {
+            if let Some(other) = self.spent.get(*k) {
+                self.descendants(other, &mut gone);
             }
         }
         if !gone.is_empty() {
-            let gone_fees: u64 = gone.iter().map(|g| self.txs[g].fee).sum();
-            let gone_rate = gone.iter().map(|g| self.txs[g].rate).max().unwrap_or(0);
+            let held: Vec<Held> = gone.iter().filter_map(|g| self.txs.get(*g)).collect();
+            let gone_fees: u64 = held.iter().map(|h| h.fee).sum();
+            let gone_rate = held.iter().map(Held::rate).max().unwrap_or(0);
             if fee <= gone_fees || rate <= gone_rate {
                 return Err(Reject::Conflict);
             }
@@ -384,33 +585,60 @@ impl Mempool {
             }
         }
 
-        for input in &tx.input {
-            let spent = self.short_outpoint(&input.previous_output);
-            self.spent.insert(spent, id);
+        // room in the tables and the arena: lower rates leave for it
+        let record = HEADER + size;
+        loop {
+            let tables = self.txs.room(1) && self.spent.room(keys.len());
+            let arena = self.arena.len() - self.dead + record <= self.arena.capacity();
+            if tables && arena {
+                break;
+            }
+            match self.lowest() {
+                Some((lowest, victim)) if lowest < rate => self.remove_with_descendants(victim),
+                _ => return Err(Reject::LowFeeRate),
+            }
         }
-        self.by_rate.insert((rate, id));
-        self.bytes += size;
-        self.fees += fee;
+        if self.arena.len() + record > self.arena.capacity() {
+            self.compact();
+        }
+        let capacity = self.arena.capacity();
+        let offset = self.arena.len() as u32;
+        self.arena.extend_from_slice(&id.to_le_bytes());
+        self.arena.extend_from_slice(&(size as u32).to_le_bytes());
+        let written = tx.consensus_encode(&mut self.arena).unwrap_or(0);
+        debug_assert_eq!(written, size, "a transaction's serialized size");
+        debug_assert_eq!(self.arena.capacity(), capacity, "the arena never grows");
+
+        for k in &keys {
+            self.spent.insert(*k, id);
+        }
         self.txs.insert(
             id,
-            Entry {
-                tx,
-                txid,
+            Held {
                 fee,
-                vsize,
-                size,
-                rate,
+                offset,
+                size: size as u32,
+                vsize: vsize as u32,
+                outputs: tx.output.len() as u32,
             },
         );
+        if self.by_rate.len() == self.by_rate_cap {
+            let txs = &self.txs;
+            self.by_rate
+                .retain(|Reverse((r, i))| txs.get(*i).is_some_and(|h| h.rate() == *r));
+        }
+        self.by_rate.push(Reverse((rate, id)));
+        self.bytes += size;
+        self.fees += fee;
 
         // room under the cap: the lowest fee rates leave
         while self.bytes > self.cap {
-            let Some(&(_, lowest)) = self.by_rate.first() else {
+            let Some((_, lowest)) = self.lowest() else {
                 break;
             };
             self.remove_with_descendants(lowest);
         }
-        if !self.txs.contains_key(&id) {
+        if self.txs.get(id).is_none() {
             return Err(Reject::LowFeeRate);
         }
         Ok(txid)
@@ -422,8 +650,8 @@ impl Mempool {
     #[doc(hidden)]
     pub fn hold_unchecked(&mut self, tx: Transaction, fee: u64) -> Result<Txid, Reject> {
         let txid = tx.compute_txid();
-        let id = self.short_txid(&txid);
-        if self.txs.contains_key(&id) {
+        let id = self.short_txid(txid.as_byte_array());
+        if self.txs.get(id).is_some() {
             return Err(Reject::Known);
         }
         self.hold(tx, txid, id, fee)
@@ -452,7 +680,7 @@ impl Mempool {
     /// A block connected: on the tip the transactions were checked against, its transactions
     /// leave, and those spending an output one of them spends, with what spends from them; on
     /// another block, every transaction leaves. The orphans leave, their proofs no longer the
-    /// accumulator's.
+    /// accumulator's. The arena is compacted once an eighth of it is dead.
     pub fn block_connected(&mut self, block: &Block) {
         self.orphans.clear();
         self.orphan_bytes = 0;
@@ -461,7 +689,7 @@ impl Mempool {
             .tip
             .is_none_or(|tip| tip == block.header.prev_blockhash);
         self.tip = Some(block.block_hash());
-        if self.txs.is_empty() {
+        if self.txs.len == 0 {
             return;
         }
         if !follows {
@@ -469,17 +697,21 @@ impl Mempool {
             return;
         }
         for tx in &block.txdata {
-            let id = self.short_txid(&tx.compute_txid());
-            if self.txs.contains_key(&id) {
+            let id = self.short_txid(tx.compute_txid().as_byte_array());
+            if self.txs.get(id).is_some() {
                 // what spends from it now spends a confirmed output
                 self.remove(id);
                 continue;
             }
             for input in &tx.input {
-                if let Some(other) = self.spent.get(&self.short_outpoint(&input.previous_output)) {
-                    self.remove_with_descendants(*other);
+                let k = self.outpoint_key(&input.previous_output.txid, input.previous_output.vout);
+                if let Some(other) = self.spent.get(k) {
+                    self.remove_with_descendants(other);
                 }
             }
+        }
+        if self.dead > self.arena.capacity() / SLACK_DIVISOR {
+            self.compact();
         }
     }
 
@@ -487,6 +719,8 @@ impl Mempool {
     pub fn clear(&mut self) {
         self.orphans.clear();
         self.orphan_bytes = 0;
+        self.arena.clear();
+        self.dead = 0;
         self.txs.clear();
         self.spent.clear();
         self.by_rate.clear();
@@ -499,16 +733,12 @@ impl Mempool {
         if !set.insert(id) {
             return;
         }
-        let Some(entry) = self.txs.get(&id) else {
+        let Some(held) = self.txs.get(id) else {
             return;
         };
-        for vout in 0..entry.tx.output.len() as u32 {
-            let outpoint = OutPoint {
-                txid: entry.txid,
-                vout,
-            };
-            if let Some(child) = self.spent.get(&self.short_outpoint(&outpoint)) {
-                self.descendants(*child, set);
+        for vout in 0..held.outputs {
+            if let Some(child) = self.spent.get(self.output_key(id, vout)) {
+                self.descendants(child, set);
             }
         }
     }
@@ -522,19 +752,127 @@ impl Mempool {
     }
 
     fn remove(&mut self, id: u64) {
-        let Some(entry) = self.txs.remove(&id) else {
+        let Some(held) = self.txs.remove(id) else {
             return;
         };
-        for input in &entry.tx.input {
-            let spent = self.short_outpoint(&input.previous_output);
-            if self.spent.get(&spent) == Some(&id) {
-                self.spent.remove(&spent);
+        let keys: Vec<u64> = prevouts(self.record(&held))
+            .map(|(txid, vout)| self.output_key(self.short_txid(&txid), vout))
+            .collect();
+        for k in keys {
+            if self.spent.get(k) == Some(id) {
+                self.spent.remove(k);
             }
         }
-        self.by_rate.remove(&(entry.rate, id));
-        self.bytes -= entry.size;
-        self.fees -= entry.fee;
+        self.bytes -= held.size as usize;
+        self.fees -= held.fee;
+        self.dead += HEADER + held.size as usize;
+        // the top of the rates stays a transaction held
+        while let Some(Reverse((rate, top))) = self.by_rate.peek() {
+            if self.txs.get(*top).is_some_and(|h| h.rate() == *rate) {
+                break;
+            }
+            self.by_rate.pop();
+        }
     }
+
+    /// Moves the live records to the front of the arena, in their order.
+    fn compact(&mut self) {
+        let mut read = 0;
+        let mut write = 0;
+        let len = self.arena.len();
+        while read < len {
+            let mut id = [0; 8];
+            id.copy_from_slice(&self.arena[read..read + 8]);
+            let mut size = [0; 4];
+            size.copy_from_slice(&self.arena[read + 8..read + 12]);
+            let record = HEADER + u32::from_le_bytes(size) as usize;
+            let live = self
+                .txs
+                .get_mut(u64::from_le_bytes(id))
+                .filter(|held| held.offset as usize == read);
+            if let Some(held) = live {
+                held.offset = write as u32;
+                if write != read {
+                    self.arena.copy_within(read..read + record, write);
+                }
+                write += record;
+            }
+            read += record;
+        }
+        self.arena.truncate(write);
+        self.dead = 0;
+    }
+}
+
+/// Reads a CompactSize at `pos`, which it moves past it.
+fn varint(bytes: &[u8], pos: &mut usize) -> u64 {
+    let first = bytes[*pos];
+    *pos += 1;
+    let width = match first {
+        0xfd => 2,
+        0xfe => 4,
+        0xff => 8,
+        n => return u64::from(n),
+    };
+    let mut value = [0; 8];
+    value[..width].copy_from_slice(&bytes[*pos..*pos + width]);
+    *pos += width;
+    u64::from_le_bytes(value)
+}
+
+/// Where the inputs of a serialized transaction start, past its version and its segregated
+/// witness marker and flag.
+fn inputs_start(tx: &[u8]) -> usize {
+    if tx[4] == 0 && tx[5] != 0 {
+        6
+    } else {
+        4
+    }
+}
+
+/// The outputs a serialized transaction spends: each previous txid (its bytes as serialized) and
+/// output index.
+fn prevouts(tx: &[u8]) -> impl Iterator<Item = ([u8; 32], u32)> + '_ {
+    let mut pos = inputs_start(tx);
+    let count = varint(tx, &mut pos);
+    (0..count).map(move |_| {
+        let mut txid = [0; 32];
+        txid.copy_from_slice(&tx[pos..pos + 32]);
+        let mut vout = [0; 4];
+        vout.copy_from_slice(&tx[pos + 32..pos + 36]);
+        pos += 36;
+        let script = varint(tx, &mut pos) as usize;
+        pos += script + 4;
+        (txid, u32::from_le_bytes(vout))
+    })
+}
+
+/// Output `vout` of a serialized transaction.
+fn output_at(tx: &[u8], vout: u32) -> Option<TxOut> {
+    let mut pos = inputs_start(tx);
+    for _ in 0..varint(tx, &mut pos) {
+        pos += 36;
+        let script = varint(tx, &mut pos) as usize;
+        pos += script + 4;
+    }
+    let count = varint(tx, &mut pos);
+    if u64::from(vout) >= count {
+        return None;
+    }
+    for i in 0..=vout {
+        let mut value = [0; 8];
+        value.copy_from_slice(&tx[pos..pos + 8]);
+        pos += 8;
+        let script = varint(tx, &mut pos) as usize;
+        if i == vout {
+            return Some(TxOut {
+                value: Amount::from_sat(u64::from_le_bytes(value)),
+                script_pubkey: ScriptBuf::from(tx[pos..pos + script].to_vec()),
+            });
+        }
+        pos += script;
+    }
+    None
 }
 
 /// Whether `tx`'s absolute lock time lets it into the block at `height`, the previous block's
@@ -765,5 +1103,224 @@ mod tests {
         // every input final: the lock time does not apply
         tx.input[0].sequence = bitcoin::Sequence::MAX;
         assert!(is_final(&tx, 100, 0));
+    }
+
+    /// A small xorshift.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn a_table_agrees_with_a_map() {
+        let mut table = Table::<u64>::new(64);
+        let mut map = BTreeMap::new();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..20_000 {
+            // few distinct keys, so that inserts, overwrites and removals all happen
+            let k = 2 + rng.below(80);
+            if rng.below(3) == 0 {
+                assert_eq!(table.remove(k), map.remove(&k));
+            } else if map.contains_key(&k) || table.room(1) {
+                table.insert(k, k * 3);
+                map.insert(k, k * 3);
+            }
+            assert_eq!(table.len, map.len());
+            for probe in 2..82 {
+                assert_eq!(table.get(probe), map.get(&probe).copied(), "key {probe}");
+            }
+        }
+    }
+
+    fn txid(i: u64) -> Txid {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&i.to_le_bytes());
+        bytes[8] = 0xa5;
+        Txid::from_byte_array(bytes)
+    }
+
+    /// A transaction spending `inputs`, with `outputs` outputs, a script and a witness of the
+    /// given sizes on each input (no witness at 0: the legacy serialization).
+    fn made(
+        seed: u64,
+        inputs: &[(Txid, u32)],
+        outputs: usize,
+        script: usize,
+        witness: usize,
+    ) -> Transaction {
+        Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: inputs
+                .iter()
+                .map(|(txid, vout)| bitcoin::TxIn {
+                    previous_output: bitcoin::OutPoint {
+                        txid: *txid,
+                        vout: *vout,
+                    },
+                    script_sig: ScriptBuf::from(vec![seed as u8; script]),
+                    sequence: bitcoin::Sequence(seed as u32),
+                    witness: if witness == 0 {
+                        bitcoin::Witness::new()
+                    } else {
+                        bitcoin::Witness::from_slice(&[vec![seed as u8; witness]])
+                    },
+                })
+                .collect(),
+            output: (0..outputs)
+                .map(|i| TxOut {
+                    value: Amount::from_sat(1_000 + seed + i as u64),
+                    script_pubkey: ScriptBuf::from(vec![0x51; 1 + (seed as usize + i) % 40]),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_parsers_read_what_rust_bitcoin_decodes() {
+        let cases = [
+            made(1, &[(txid(1), 0)], 1, 0, 0),
+            made(2, &[(txid(2), 3), (txid(3), 7)], 3, 107, 0),
+            made(3, &[(txid(4), 1)], 2, 0, 72),
+            // CompactSize of 3 and 5 bytes
+            made(4, &[(txid(5), 2), (txid(6), 0)], 300, 300, 70_000),
+            made(5, &[(txid(7), 9)], 1, 70_000, 0),
+        ];
+        for tx in cases {
+            let bytes = bitcoin::consensus::serialize(&tx);
+            let read: Vec<_> = prevouts(&bytes).collect();
+            let expected: Vec<_> = tx
+                .input
+                .iter()
+                .map(|i| {
+                    (
+                        *i.previous_output.txid.as_byte_array(),
+                        i.previous_output.vout,
+                    )
+                })
+                .collect();
+            assert_eq!(read, expected);
+            for (vout, out) in tx.output.iter().enumerate() {
+                assert_eq!(output_at(&bytes, vout as u32).as_ref(), Some(out));
+            }
+            assert_eq!(output_at(&bytes, tx.output.len() as u32), None);
+        }
+    }
+
+    /// The tables, the arena and the counters agree with the transactions held, each of which
+    /// decodes as it was given.
+    fn check(mempool: &Mempool, given: &BTreeMap<Txid, Transaction>) {
+        let mut held = 0;
+        let mut bytes = 0;
+        let mut fees = 0;
+        let mut lowest = None;
+        for (txid, tx) in given {
+            let Some(entry) = mempool.get(txid) else {
+                continue;
+            };
+            held += 1;
+            bytes += entry.size;
+            fees += entry.fee;
+            lowest = Some(lowest.map_or(entry.rate, |l: u64| l.min(entry.rate)));
+            assert_eq!(mempool.transaction(txid).as_ref(), Some(tx));
+            assert_eq!(entry.size, tx.total_size());
+            let id = mempool.short_txid(txid.as_byte_array());
+            for input in &tx.input {
+                let k =
+                    mempool.outpoint_key(&input.previous_output.txid, input.previous_output.vout);
+                assert_eq!(mempool.spent.get(k), Some(id), "the output it spends");
+            }
+        }
+        let stats = mempool.stats();
+        assert_eq!(stats.transactions, held);
+        assert_eq!(stats.bytes, bytes);
+        assert_eq!(stats.fees, fees);
+        assert_eq!(stats.min_rate, lowest.unwrap_or(0));
+        assert!(bytes <= mempool.cap);
+        assert!(mempool.arena.len() <= mempool.arena.capacity());
+    }
+
+    #[test]
+    fn the_arena_and_tables_keep_what_is_held() {
+        let mut mempool = Mempool::new(20_000, 7);
+        let capacity = mempool.arena.capacity();
+        let mut given: BTreeMap<Txid, Transaction> = BTreeMap::new();
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut confirmed = 1_000;
+        for round in 0..1_500u64 {
+            // spends a confirmed output, or an output of a transaction given (held or not, or
+            // spent already: a conflict)
+            let inputs: Vec<(Txid, u32)> = (0..1 + rng.below(3))
+                .map(|_| {
+                    if given.is_empty() || rng.below(3) == 0 {
+                        confirmed += 1;
+                        (txid(confirmed), rng.below(4) as u32)
+                    } else {
+                        let pick = rng.below(given.len() as u64) as usize;
+                        let (parent, tx) = given.iter().nth(pick).unwrap();
+                        (*parent, rng.below(tx.output.len() as u64) as u32)
+                    }
+                })
+                .collect();
+            let tx = made(
+                round,
+                &inputs,
+                1 + rng.below(4) as usize,
+                rng.below(120) as usize,
+                rng.below(3) as usize * 40,
+            );
+            let id = tx.compute_txid();
+            let fee = 1 + rng.below(50) * tx.vsize() as u64;
+            let _ = mempool.hold(tx.clone(), id, mempool.short_txid(id.as_byte_array()), fee);
+            given.insert(id, tx);
+            check(&mempool, &given);
+            if round % 100 == 99 {
+                // a block confirming some held transactions and spending some outputs they
+                // spend
+                let held: Vec<Transaction> = given
+                    .iter()
+                    .filter(|(t, _)| mempool.contains(t) && rng.below(4) == 0)
+                    .map(|(_, tx)| tx.clone())
+                    .collect();
+                let mut txdata = vec![made(0, &[(Txid::all_zeros(), u32::MAX)], 1, 4, 0)];
+                txdata.extend(held.iter().take(10).cloned());
+                if let Some(victim) = held.get(10) {
+                    let spends = victim.input[0].previous_output;
+                    txdata.push(made(round + 7, &[(spends.txid, spends.vout)], 1, 3, 0));
+                }
+                let block = Block {
+                    header: bitcoin::block::Header {
+                        version: bitcoin::block::Version::TWO,
+                        prev_blockhash: mempool.tip.unwrap_or(BlockHash::all_zeros()),
+                        merkle_root: bitcoin::TxMerkleNode::all_zeros(),
+                        time: round as u32,
+                        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
+                        nonce: 0,
+                    },
+                    txdata,
+                };
+                mempool.block_connected(&block);
+                for tx in held.iter().take(11) {
+                    assert!(
+                        !mempool.contains(&tx.compute_txid()),
+                        "confirmed or in conflict"
+                    );
+                }
+                check(&mempool, &given);
+                mempool.compact();
+                check(&mempool, &given);
+            }
+        }
+        assert_eq!(mempool.arena.capacity(), capacity, "the arena never grew");
     }
 }

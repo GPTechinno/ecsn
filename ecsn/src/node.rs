@@ -75,8 +75,9 @@ pub struct Config {
     /// is asked for only if they leave room for it (beyond the first block in flight, always
     /// asked for).
     pub free_memory: Option<fn() -> (usize, usize)>,
-    /// The most serialized bytes of unconfirmed transactions the mempool holds; 0 for no
-    /// mempool, the bridge then asked for no transactions.
+    /// The most serialized bytes of unconfirmed transactions the mempool holds, its memory (about
+    /// 1.5 times that) taken when the node is made; 0 for no mempool, the bridge then asked for no
+    /// transactions.
     pub mempool: usize,
     /// A script interpreter: the scripts of each block validated and of each transaction the
     /// mempool takes are checked with it. None: no script is checked.

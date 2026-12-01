@@ -151,7 +151,9 @@ held spends replaces it, and what spends from it, only paying more in all and pe
 spending outputs of a transaction not held waits aside for it until the next block. Beyond the cap
 (`--mempool`, MB of serialized transactions; `ECSN_MEMPOOL` on the board) the lowest fee rates
 leave first, with what spends from them; on the board no transaction is asked for while the heap
-is short. The mempool is off by default (below).
+is short. Its memory, about 1.5 times the cap, is taken when the node starts and never grows: the
+transactions are kept serialized in one arena compacted in place, the indexes in tables of
+fixed-size records, so the heap is not cut up. The mempool is off by default (below).
 
 utreexod 0.5.1 changes its own copy of a transaction each time it sends it as a `utreexotx` (the
 output indexes of its inputs shifted): the node asks for each transaction once, and takes only
@@ -177,6 +179,7 @@ ecsn-mempool --network bitcoin --peers 3 --minutes 120 --out mainnet.rec
 cargo build -p ecsn-replay --release --target wasm32-wasip1
 wasmtime run --dir . target/wasm32-wasip1/release/ecsn-replay.wasm mainnet.rec 8   # cap, MiB
 wasmtime run --dir . target/wasm32-wasip1/release/ecsn-replay.wasm mainnet.rec 8 raw
+wasmtime run --dir . target/wasm32-wasip1/release/ecsn-replay.wasm mainnet.rec 4 ecsn   # the node's own mempool
 ```
 
 `raw` keeps each transaction as its bytes with the outputs it spends instead of decoded. On two
@@ -185,6 +188,13 @@ block's payload lacked a free block (the largest at least 11 MB at a 4 MiB cap, 
 free bytes in smaller ones at each block), and the mempool took 2.2 to 2.9 bytes of heap a byte
 whether decoded or raw (raw saves 8 to 10 %): its indexes (by txid, by output spent, the arrival
 order) cost as much as its transactions.
+
+`ecsn` replays the node's own mempool (`ecsn::mempool`), its transactions held unchecked at a fee
+rate drawn from their txid. It kept them decoded in B-trees until 2026-12-01: on 17 hours of
+mainnet (340,828 transactions, 101 blocks) it took 2.19 bytes of heap a byte held at a 4 MiB cap,
+and at 8 MiB the largest free block at a block fell to 5.3 MB. Now kept serialized in an arena
+with tables allocated once, the same transactions take 1.50 bytes a byte (6.3 MB at 4 MiB), and
+the largest free block at a block stays above 24 MB at 4 MiB and 17.8 MB at 8 MiB.
 
 ## The flash chain store
 
