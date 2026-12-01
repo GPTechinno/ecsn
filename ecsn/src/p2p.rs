@@ -307,7 +307,7 @@ pub enum Message {
 }
 
 /// Pads a command name to 12 bytes.
-const fn command(name: &str) -> [u8; 12] {
+pub(crate) const fn command(name: &str) -> [u8; 12] {
     let mut out = [0; 12];
     let bytes = name.as_bytes();
     let mut i = 0;
@@ -839,6 +839,8 @@ impl FillBytes for Given {
 struct V2 {
     inbound: InboundCipher,
     outbound: OutboundCipher,
+    /// The session ID, which both sides know and nobody else.
+    session: [u8; 32],
 }
 
 /// Bytes from `io`, those of `ahead` first: 0 when it closed. Cancel-safe when `io`'s `read` is.
@@ -911,6 +913,12 @@ impl<T: Read + Write> Connection<T> {
     /// Whether the connection is in the v2 transport.
     pub fn is_v2(&self) -> bool {
         self.v2.is_some()
+    }
+
+    /// The v2 session ID (BIP 324), which both sides know and nobody else: what a signature
+    /// binds to this connection. `None` in the v1 transport.
+    pub fn session_id(&self) -> Option<[u8; 32]> {
+        self.v2.as_ref().map(|v2| v2.session)
     }
 
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), Error<T::Error>> {
@@ -988,8 +996,13 @@ impl<T: Read + Write> Connection<T> {
             self.read_exact(&mut packet).await?;
             match handshake.receive_version(&mut packet).map_err(Error::V2)? {
                 VersionResult::Complete { cipher } => {
+                    let session = *cipher.id().as_bytes();
                     let (inbound, outbound) = cipher.into_split();
-                    self.v2 = Some(V2 { inbound, outbound });
+                    self.v2 = Some(V2 {
+                        inbound,
+                        outbound,
+                        session,
+                    });
                     return Ok(());
                 }
                 VersionResult::Decoy(h) => handshake = h,

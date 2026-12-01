@@ -13,6 +13,8 @@
 //! - [`sha512`]: SHA-512's compression unrolled by 8 rounds, for the accumulator's hashes on the
 //!   board.
 //! - [`sntp`]: the time of day from an SNTP server, for a board with no clock.
+//! - [`punch`]: links between partners behind NATs, punched through with the bridge as the
+//!   coordinator.
 
 #![no_std]
 
@@ -23,6 +25,7 @@ pub mod flash;
 pub mod mempool;
 pub mod node;
 pub mod p2p;
+pub mod punch;
 pub mod scripts;
 pub mod sha512;
 pub mod sntp;
