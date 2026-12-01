@@ -1,0 +1,61 @@
+[package]
+name = "ecsn-punch-test"
+description = "Hole punching between two NUCLEO-144 boards behind real NATs: `ecsn::punch_client` on a NUCLEO-H743ZI2 (`h743`, the default) or a NUCLEO-F767ZI (`f767`), through an `ecsn-rendezvous` coordinator"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Georges Palauqui <g.palauqui@gptechinno.com>"]
+publish = false
+
+[dependencies]
+ecsn = { path = "../ecsn" }
+bitcoin = { version = "0.32.8", default-features = false }
+# one signature checked a link: the small tables, not the 1 MB of the default window
+secp256k1 = { version = "0.29", default-features = false, features = ["alloc", "lowmemory"] }
+embassy-stm32 = { version = "0.6.0", features = ["defmt", "time-driver-any", "exti", "memory-x", "unstable-pac"] }
+embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-time = { version = "0.5.1", features = ["defmt", "defmt-timestamp-uptime"] }
+embassy-net = { version = "0.9.1", features = ["defmt", "tcp", "dns", "dhcpv4", "medium-ethernet", "proto-ipv4"] }
+embassy-futures = "0.1"
+embedded-io-async = "0.7"
+static_cell = "2"
+cortex-m = { version = "0.7.7", features = ["inline-asm", "critical-section-single-core"] }
+cortex-m-rt = "0.7.7"
+critical-section = "1"
+defmt = "1.0"
+defmt-rtt = "1.0"
+panic-probe = { version = "1.0", features = ["print-defmt"] }
+rlsf = { version = "0.2.3", features = ["unstable"] }
+tracing = { version = "0.1", default-features = false }
+
+[features]
+default = ["h743"]
+# the NUCLEO-H743ZI2: an STM32H743ZI at 400 MHz from the HSI
+h743 = ["embassy-stm32/stm32h743zi"]
+# the NUCLEO-F767ZI: an STM32F767ZI at 216 MHz from the ST-LINK's 8 MHz
+f767 = ["embassy-stm32/stm32f767zi", "embassy-stm32/single-bank"]
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1
+debug = 2
+lto = "fat"
+opt-level = "s"
+
+[profile.release.package.chacha20-poly1305]
+opt-level = 3
+
+# `TcpSocket::connect_from`, a connection from a chosen local port, which hole punching needs:
+# embassy-net 0.9.1 on the fork's `embassy-net-v0.9.1-connect-from`, with the embassy crates of the
+# same commit (the same versions as crates.io's), so that each is there once
+[patch.crates-io]
+embassy-net = { git = "https://github.com/Georges760/embassy", branch = "embassy-net-v0.9.1-connect-from" }
+embassy-net-driver = { git = "https://github.com/Georges760/embassy", branch = "embassy-net-v0.9.1-connect-from" }
+embassy-time = { git = "https://github.com/Georges760/embassy", branch = "embassy-net-v0.9.1-connect-from" }
+embassy-time-driver = { git = "https://github.com/Georges760/embassy", branch = "embassy-net-v0.9.1-connect-from" }
+embassy-sync = { git = "https://github.com/Georges760/embassy", branch = "embassy-net-v0.9.1-connect-from" }
+embassy-futures = { git = "https://github.com/Georges760/embassy", branch = "embassy-net-v0.9.1-connect-from" }
+# the node's, as the firmware's
+rustreexo = { git = "https://github.com/GPTechinno/rustreexo", branch = "proof-memory" }

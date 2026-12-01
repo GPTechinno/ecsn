@@ -1,0 +1,15 @@
+[target.thumbv7em-none-eabihf]
+# the NUCLEO-H743ZI2 through its ST-LINK; for the NUCLEO-F767ZI, `--chip STM32F767ZITx` (see main.rs)
+runner = [
+  "probe-rs",
+  "run",
+  "--chip",
+  "STM32H743ZITx",
+  "--log-format={{t:dimmed} [{L:bold}]} {s}",
+]
+
+[build]
+target = "thumbv7em-none-eabihf"
+
+[env]
+DEFMT_LOG = "info"

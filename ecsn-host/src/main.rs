@@ -103,14 +103,25 @@ struct Args {
     /// `--rendezvous`), to try hole punching
     #[arg(long, value_name = "HOST:PORT", requires = "key")]
     coordinator: Option<String>,
+    /// With `--coordinator`: the local address its connections go from, when the route would pick
+    /// another (to reach a coordinator in a container with the address the partner sees)
+    #[arg(long, value_name = "IP", requires = "coordinator")]
+    bind: Option<std::net::IpAddr>,
+    /// Print the public key of `--key` (the file created if missing) and exit
+    #[arg(long, requires = "key")]
+    show_key: bool,
 }
 
 /// The most bytes of a saved address book.
 const BOOK_BYTES: usize = 64 * 1024;
 
 /// TCP connections, given 10 s to open. Their sockets let another bind the same local address
-/// (`SO_REUSEADDR`, `SO_REUSEPORT`), so that a punch can go from a connection's port.
-struct TcpDialer;
+/// (`SO_REUSEADDR`, `SO_REUSEPORT`), so that a punch can go from a connection's port. From `from`
+/// when set, else from the address the route picks.
+#[derive(Clone, Copy, Default)]
+struct TcpDialer {
+    from: Option<std::net::IpAddr>,
+}
 
 /// A TCP socket of `addr`'s family that another may bind beside.
 fn reusable_socket(addr: SocketAddr) -> Option<TcpSocket> {
@@ -129,6 +140,9 @@ impl Dialer for TcpDialer {
 
     async fn connect(&mut self, addr: SocketAddr) -> Option<Self::Io<'_>> {
         let socket = reusable_socket(addr)?;
+        if let Some(ip) = self.from {
+            socket.bind(SocketAddr::new(ip, 0)).ok()?;
+        }
         let stream = tokio::time::timeout(Duration::from_secs(10), socket.connect(addr))
             .await
             .ok()?
@@ -262,6 +276,18 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
+    if let (true, Some(path)) = (args.show_key, &args.key) {
+        return match load_key(path) {
+            Ok(identity) => {
+                println!("{}", identity.key().as_hex());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{}: {e}", path.display());
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Some(coordinator) = &args.coordinator {
         return punch_client(&args, coordinator).await;
     }
@@ -431,7 +457,7 @@ async fn follow<S: ChainStore>(args: &Args, node: &Node<S>, peer: &str) -> ExitC
         }
     }
     let clock = TokioClock(Instant::now());
-    let mut dialers: Vec<TcpDialer> = (0..=args.peers).map(|_| TcpDialer).collect();
+    let mut dialers: Vec<TcpDialer> = (0..=args.peers).map(|_| TcpDialer::default()).collect();
     let slots = dialers.iter_mut().enumerate().map(|(slot, dialer)| {
         let role = if slot == 0 { Role::Bridge } else { Role::Peer };
         node.run_slot(slot, role, dialer, &clock)
@@ -485,7 +511,7 @@ async fn follow<S: ChainStore>(args: &Args, node: &Node<S>, peer: &str) -> ExitC
             info!("{line}");
         }
     };
-    let mut partner_dialer = TcpDialer;
+    let mut partner_dialer = TcpDialer::default();
     tokio::join!(
         join_all(slots),
         node.discover(&mut resolver, &clock),
@@ -538,9 +564,10 @@ async fn punch_client(args: &Args, coordinator: &str) -> ExitCode {
         partner,
         user_agent: concat!("/ecsn-host:", env!("CARGO_PKG_VERSION"), "/"),
     };
+    let mut dialer = TcpDialer { from: args.bind };
     let clock = TokioClock(Instant::now());
     client
-        .run(&mut TcpDialer, &mut TcpDialer, &clock, &|state| {
+        .run(&mut dialer.clone(), &mut dialer, &clock, &|state| {
             info!("punch client: {state:?}")
         })
         .await
@@ -562,14 +589,22 @@ mod tests {
         let (from_a, from_b, a, b) = runtime.block_on(async {
             let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let bridge = server.local_addr().unwrap();
-            let a_bridge = TcpDialer.connect(bridge).await.unwrap().into_inner();
-            let b_bridge = TcpDialer.connect(bridge).await.unwrap().into_inner();
+            let a_bridge = TcpDialer::default()
+                .connect(bridge)
+                .await
+                .unwrap()
+                .into_inner();
+            let b_bridge = TcpDialer::default()
+                .connect(bridge)
+                .await
+                .unwrap()
+                .into_inner();
             let (a, b) = (
                 a_bridge.local_addr().unwrap(),
                 b_bridge.local_addr().unwrap(),
             );
-            let mut a_dialer = TcpDialer;
-            let mut b_dialer = TcpDialer;
+            let mut a_dialer = TcpDialer::default();
+            let mut b_dialer = TcpDialer::default();
             let late = async {
                 tokio::time::sleep(Duration::from_millis(gap)).await;
                 b_dialer.punch(b, a, 3_000).await
