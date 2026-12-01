@@ -12,6 +12,8 @@
 #   just emu signet --volatile           extra options go to the emulator
 #   just build-fw                        the mainnet firmware alone
 #   just flash signet                    on a board, through its ST-LINK (probe-rs)
+#   just rendezvous                      the hole-punching coordinator for a server
+#   just punch-test f767                 the hole-punching test on a NUCLEO board
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
@@ -54,3 +56,22 @@ flash network="mainnet":
     set -euo pipefail
     eval "$({{ just_executable() }} env {{ network }})"
     devenv shell -- bash -c 'cd firmware && CARGO_TARGET_DIR=target/{{ network }} cargo run --release'
+
+# ecsn-rendezvous, the hole-punching coordinator, as a static x86_64 binary for a server.
+rendezvous:
+    devenv shell -- cargo zigbuild --release --target x86_64-unknown-linux-musl -p ecsn-rendezvous
+    @echo target/x86_64-unknown-linux-musl/release/ecsn-rendezvous
+
+# The hole-punching test on a NUCLEO-144 board through its ST-LINK: `board` h743 (NUCLEO-H743ZI2)
+# or f767 (NUCLEO-F767ZI); PUNCH_COORDINATOR, PUNCH_SECRET and PUNCH_PARTNER in the environment.
+punch-test board="h743":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{ board }}" in
+        h743) chip=STM32H743ZITx ;;
+        f767) chip=STM32F767ZITx ;;
+        *) echo "unknown board {{ board }}: h743 or f767" >&2; exit 1 ;;
+    esac
+    devenv shell -- bash -c "cd punch-test \
+        && cargo build --release --no-default-features --features {{ board }} --target-dir target/{{ board }} \
+        && probe-rs run --chip $chip target/{{ board }}/thumbv7em-none-eabihf/release/ecsn-punch-test"

@@ -25,7 +25,7 @@ use crate::punch::{
 pub const PUNCHRES: [u8; 12] = command("punchres");
 
 /// Seconds between two requests for the partner, while not linked.
-const ASK_EVERY: u64 = 15;
+const ASK_EVERY: u64 = 25;
 /// Milliseconds a punch is tried for, and of them toward the partner's own address first.
 const PUNCH_WINDOW: u64 = 10_000;
 const LOCAL_PHASE: u64 = 3_000;
