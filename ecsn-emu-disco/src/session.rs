@@ -243,6 +243,11 @@ fn run(
                     stopped = disco.watchdog_reset().err();
                     seen_screen = u64::MAX;
                 }
+                Some(Event::SystemReset { pc }) => {
+                    pending.push(format!("{t:10.6} emu: system reset (pc {pc:#010x})"));
+                    stopped = disco.system_reset().err();
+                    seen_screen = u64::MAX;
+                }
                 None => {}
             }
             // real time: the board's peers are real

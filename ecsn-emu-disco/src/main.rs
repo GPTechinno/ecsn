@@ -80,6 +80,10 @@ struct Args {
     /// their first calls, so virtual time is the same
     #[arg(long)]
     no_host_sha: bool,
+    /// Run every instruction one by one instead of in rax's fast loop (the same instructions in
+    /// the same virtual time). Headless only
+    #[arg(long)]
+    no_fast: bool,
     /// Save what the display shows as a PNG at the end of a headless run
     #[arg(long, value_name = "PNG")]
     screen_png: Option<PathBuf>,
@@ -171,6 +175,7 @@ fn main() -> ExitCode {
         }
     };
     disco.machine.periph().trace = args.mmio_trace;
+    disco.set_fast(!args.no_fast);
     let total = (args.seconds * PS_PER_S as f64) as u64;
     let started = Instant::now();
     let mut pace = Pace::new(disco.now());
@@ -204,9 +209,13 @@ fn main() -> ExitCode {
             leds = disco.leds;
             println!("{t:10.6} LEDs LD1-LD4: {leds:?}");
         }
-        if let Some(Event::WatchdogReset { pc }) = out.event {
-            println!("{t:10.6} emu: watchdog reset (pc {pc:#010x})");
-            if let Err(e) = disco.watchdog_reset() {
+        if let Some(Event::WatchdogReset { pc } | Event::SystemReset { pc }) = out.event {
+            let (what, reset) = match out.event {
+                Some(Event::WatchdogReset { .. }) => ("watchdog", disco.watchdog_reset()),
+                _ => ("system", disco.system_reset()),
+            };
+            println!("{t:10.6} emu: {what} reset (pc {pc:#010x})");
+            if let Err(e) = reset {
                 eprintln!("{e}");
                 failed = true;
                 break;
@@ -218,7 +227,7 @@ fn main() -> ExitCode {
                 Event::Fault { pc, message } => {
                     println!("{t:10.6} stopped at {pc:#010x}: {message}")
                 }
-                Event::WatchdogReset { .. } => {}
+                Event::WatchdogReset { .. } | Event::SystemReset { .. } => {}
             }
             println!(
                 "registers: {}",

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use esp32s3_rax::machine::TICK_HZ;
 use esp32s3_rax::net::nat::{Router, RouterConfig};
 use stm32h7_rax::devices::ltdc::Frame;
-use stm32h7_rax::devices::rcc::RESET_IWDG1;
+use stm32h7_rax::devices::rcc::{RESET_IWDG1, RESET_SOFTWARE};
 use stm32h7_rax::rax::isa::arm::common::cpu::ArmCpu;
 use stm32h7_rax::rax::isa::arm::cortex_m::CortexMCpu;
 use stm32h7_rax::{Config, Event, HostFunction, Stm32h7};
@@ -48,6 +48,8 @@ pub struct Disco {
     controller: Controller,
     /// Whether the firmware's SHA-256 compression runs on the host.
     host_sha: bool,
+    /// Whether the core runs in rax's fast loop.
+    fast: bool,
     /// The virtual time, instructions and sleep of the chips before this one
     /// (each reset starts a new chip).
     before: (u64, u64, u64),
@@ -90,12 +92,14 @@ impl Disco {
             }
             _ => vec![0xFF; QSPI_BYTES],
         };
-        let (machine, panel) = Self::chip(elf, flash, controller, host_sha)?;
+        let (mut machine, panel) = Self::chip(elf, flash, controller, host_sha)?;
+        machine.set_fast(true);
         Ok(Self {
             machine,
             elf: elf.to_vec(),
             controller,
             host_sha,
+            fast: true,
             before: (0, 0, 0),
             logs: Logs::new(elf)?,
             router: Router::new(RouterConfig::default(), 0),
@@ -152,8 +156,9 @@ impl Disco {
             let p = self.machine.periph();
             (p.quadspi.flash.bytes.clone(), p.rcc.reset_flags())
         };
-        let (machine, panel) = Self::chip(&self.elf, flash, self.controller, self.host_sha)?;
+        let (mut machine, panel) = Self::chip(&self.elf, flash, self.controller, self.host_sha)?;
         machine.periph().rcc.set_reset_flags(kept | flags);
+        machine.set_fast(self.fast);
         let trace = self.machine.periph().trace;
         machine.periph().trace = trace;
         self.before = (self.now(), self.instructions(), self.asleep());
@@ -169,6 +174,25 @@ impl Disco {
     /// A watchdog reset, as [`Disco::restart`] does it.
     pub fn watchdog_reset(&mut self) -> Result<(), String> {
         self.restart(RESET_IWDG1)
+    }
+
+    /// A reset the firmware asked for (SYSRESETREQ): the chip's peripherals and core reset, the
+    /// reset flags `RESET_SOFTWARE` added, every memory and what the board attaches kept, as on
+    /// the chip; the logs, the LEDs and the screen start again.
+    pub fn system_reset(&mut self) -> Result<(), String> {
+        self.machine.system_reset(RESET_SOFTWARE);
+        self.logs = Logs::new(&self.elf)?;
+        self.leds = [false; 4];
+        self.showing = false;
+        self.screen = Screen::default();
+        Ok(())
+    }
+
+    /// Runs the core in rax's fast loop (`on`, the default): the same instructions in the same
+    /// virtual time, with less work for each; across resets.
+    pub fn set_fast(&mut self, on: bool) {
+        self.fast = on;
+        self.machine.set_fast(on);
     }
 
     /// The board's virtual time, picoseconds, across resets.
