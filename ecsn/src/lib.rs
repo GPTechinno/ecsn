@@ -10,6 +10,8 @@
 //! - [`mempool`]: unconfirmed transactions with their Utreexo proofs, checked as they come.
 //! - [`scripts`]: the flags of the script interpreter, and the checks of a transaction's scripts
 //!   by the function the node is given.
+//! - [`sha512`]: SHA-512's compression unrolled by 8 rounds, for the accumulator's hashes on the
+//!   board.
 //! - [`sntp`]: the time of day from an SNTP server, for a board with no clock.
 
 #![no_std]
@@ -22,5 +24,6 @@ pub mod mempool;
 pub mod node;
 pub mod p2p;
 pub mod scripts;
+pub mod sha512;
 pub mod sntp;
 pub mod store;
