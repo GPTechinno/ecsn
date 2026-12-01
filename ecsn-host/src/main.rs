@@ -98,6 +98,11 @@ struct Args {
     /// coordinates hole punching; repeat for several
     #[arg(long = "partner", value_name = "KEY", requires = "key")]
     partners: Vec<String>,
+    /// Run no node, only a hole-punching client (`ecsn::punch_client`) toward the one
+    /// `--partner`, through the coordinator at this address (`ecsn-rendezvous`, or castor with
+    /// `--rendezvous`), to try hole punching
+    #[arg(long, value_name = "HOST:PORT", requires = "key")]
+    coordinator: Option<String>,
 }
 
 /// The most bytes of a saved address book.
@@ -257,6 +262,9 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
+    if let Some(coordinator) = &args.coordinator {
+        return punch_client(&args, coordinator).await;
+    }
     if let Some(mib) = args.heap_limit {
         HEAP.set_limit(mib << 20);
     }
@@ -485,6 +493,57 @@ async fn follow<S: ChainStore>(args: &Args, node: &Node<S>, peer: &str) -> ExitC
         report
     );
     ExitCode::SUCCESS
+}
+
+/// The hole-punching client alone, toward the one `--partner` through `coordinator`.
+async fn punch_client(args: &Args, coordinator: &str) -> ExitCode {
+    let Some(path) = &args.key else {
+        return ExitCode::FAILURE;
+    };
+    let identity = match load_key(path) {
+        Ok(identity) => identity,
+        Err(e) => {
+            eprintln!("{}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let partner = match args.partners.as_slice() {
+        [partner] => match <[u8; 32]>::from_hex(partner) {
+            Ok(key) => key,
+            Err(e) => {
+                eprintln!("--partner {partner}: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => {
+            eprintln!("--coordinator: one --partner");
+            return ExitCode::FAILURE;
+        }
+    };
+    let address = match tokio::net::lookup_host(coordinator)
+        .await
+        .map(|mut a| a.next())
+    {
+        Ok(Some(address)) => address,
+        _ => {
+            eprintln!("--coordinator {coordinator}: no address");
+            return ExitCode::FAILURE;
+        }
+    };
+    info!("node key {}", identity.key().as_hex());
+    let client = ecsn::punch_client::Client {
+        coordinator: address,
+        network: args.network,
+        identity: &identity,
+        partner,
+        user_agent: concat!("/ecsn-host:", env!("CARGO_PKG_VERSION"), "/"),
+    };
+    let clock = TokioClock(Instant::now());
+    client
+        .run(&mut TcpDialer, &mut TcpDialer, &clock, &|state| {
+            info!("punch client: {state:?}")
+        })
+        .await
 }
 
 #[cfg(test)]

@@ -15,6 +15,8 @@
 //! - [`sntp`]: the time of day from an SNTP server, for a board with no clock.
 //! - [`punch`]: links between partners behind NATs, punched through with the bridge as the
 //!   coordinator.
+//! - [`punch_client`]: a client of a hole-punching coordinator on its own, without the node, to
+//!   try hole punching behind real NATs.
 
 #![no_std]
 
@@ -26,6 +28,7 @@ pub mod mempool;
 pub mod node;
 pub mod p2p;
 pub mod punch;
+pub mod punch_client;
 pub mod scripts;
 pub mod sha512;
 pub mod sntp;
