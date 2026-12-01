@@ -550,3 +550,69 @@ fn a_bridge_without_the_blocks_of_the_best_chain_is_left() {
     assert!(left_after >= Duration::from_secs(1200), "{left_after:?}");
     assert!(left_after < Duration::from_secs(1400), "{left_after:?}");
 }
+
+/// A v2 bridge that does its handshake, then never answers `getheaders`, as if it dropped the
+/// request.
+async fn bridge_deaf_to_getheaders(io: DuplexStream) {
+    let mut conn = Connection::new(FromTokio::new(io), Network::Regtest);
+    if conn
+        .start_v2(bip324::Role::Responder, [7; 64])
+        .await
+        .is_err()
+    {
+        return;
+    }
+    while let Ok(message) = conn.recv().await {
+        if let Message::Version(_) = message {
+            for answer in [version("/deaf/", BRIDGE, 110), Message::Verack] {
+                if conn.send(&answer).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_header_sync_without_answer_connects_again() {
+    let fixture = fixture();
+    let node = node();
+    let addr: SocketAddr = "10.0.2.2:18444".parse().unwrap();
+    assert!(node.add_address(addr, 0, Source::Configured));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let (synced_after, streams_left) = runtime.block_on(async {
+        let start = tokio::time::Instant::now();
+        let (a, a_far) = tokio::io::duplex(1 << 16);
+        let (b, b_far) = tokio::io::duplex(1 << 16);
+        let mut dialer = Streams([a, b].into());
+        let clock = PausedClock(start);
+        let slot = node.run_slot(0, Role::Bridge, &mut dialer, &clock);
+        let synced = async {
+            while node.chain().get_validation_index().unwrap() < 110 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            start.elapsed()
+        };
+        let all = async {
+            tokio::join!(
+                slot,
+                bridge_deaf_to_getheaders(a_far),
+                bridge_of_110_v2(b_far, &fixture)
+            )
+        };
+        let synced_after = tokio::select! {
+            _ = all => unreachable!(),
+            after = synced => after,
+            _ = tokio::time::sleep(Duration::from_secs(600)) => panic!("no sync in 10 min: phase {:?}", node.status().phase),
+        };
+        (synced_after, dialer.0.len())
+    });
+    assert_eq!(streams_left, 0, "a second connection");
+    // the first connection left after 15 s without headers, not before
+    assert!(synced_after >= Duration::from_secs(15), "{synced_after:?}");
+    assert!(synced_after < Duration::from_secs(60), "{synced_after:?}");
+}

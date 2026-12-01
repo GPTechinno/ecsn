@@ -112,6 +112,10 @@ const FEW_PEERS: usize = 32;
 const STALE_BRIDGE: u64 = 1200;
 /// Seconds between two looks at the bridge's progress.
 const STALE_CHECK: u64 = 60;
+/// Seconds without a new header while syncing headers, after which the bridge's connection ends
+/// and the next one asks again: the request or its answer was dropped (castor drops a peer's
+/// messages beyond 100 in a second, which a sync on a fast link reaches).
+const HEADERS_TIMEOUT: u64 = 15;
 
 /// The most transactions asked of the bridge and not here yet.
 const MAX_ASKED: usize = 5000;
@@ -1340,8 +1344,10 @@ impl<S: ChainStore> Node<S> {
                 };
                 let stale = async {
                     match role {
-                        Role::Bridge => self.stalled(clock).await,
-                        Role::Peer => pending::<()>().await,
+                        Role::Bridge => {
+                            select(self.stalled(clock), self.headers_stalled(clock)).await
+                        }
+                        Role::Peer => pending().await,
                     }
                 };
                 let result = select3(run, handshake, stale).await;
@@ -1380,12 +1386,16 @@ impl<S: ChainStore> Node<S> {
                         debug!("{name} {addr}: no handshake in {HANDSHAKE_TIMEOUT} s");
                         Outcome::Unreached
                     }
-                    Either3::Third(()) => {
+                    Either3::Third(Either::First(())) => {
                         warn!(
                             "{name} {addr}: no block of the best chain in {} min, another bridge",
                             STALE_BRIDGE / 60
                         );
                         Outcome::Behind
+                    }
+                    Either3::Third(Either::Second(())) => {
+                        info!("{name} {addr}: no headers in {HEADERS_TIMEOUT} s, asked again");
+                        Outcome::Ended
                     }
                 };
             };
@@ -1410,6 +1420,23 @@ impl<S: ChainStore> Node<S> {
                 validated = now_validated;
                 since = clock.now();
             } else if clock.now() - since >= STALE_BRIDGE {
+                return;
+            }
+        }
+    }
+
+    /// Returns once the bridge's connection has brought no new header for [`HEADERS_TIMEOUT`]
+    /// seconds while syncing headers: an answer is not coming.
+    async fn headers_stalled<C: Clock>(&self, clock: &C) {
+        let mut best = None;
+        let mut since = clock.now();
+        loop {
+            clock.sleep(1).await;
+            let now_best = self.chain.get_best_block().ok();
+            if now_best != best || self.status.borrow().phase != Phase::Headers {
+                best = now_best;
+                since = clock.now();
+            } else if clock.now() - since >= HEADERS_TIMEOUT {
                 return;
             }
         }
