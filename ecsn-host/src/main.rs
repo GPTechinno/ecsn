@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::Network;
 use clap::Parser;
-use ecsn::node::{Clock, Config, Dialer, Node, Resolver, Role, Source};
+use ecsn::node::{Clock, Config, Dialer, Node, Resolver, Role, Source, PUNCH_RETRY};
 use ecsn::p2p::{default_port, Connection};
 use ecsn::punch::{Identity, Partners};
 use ecsn::store::{FlashChainStore, MemChainStore};
@@ -143,10 +143,43 @@ impl Dialer for TcpDialer {
         io.inner().local_addr().ok()
     }
 
-    async fn connect_from(&mut self, local: SocketAddr, addr: SocketAddr) -> Option<Self::Io<'_>> {
-        let socket = reusable_socket(addr)?;
-        socket.bind(local).ok()?;
-        let stream = socket.connect(addr).await.ok()?;
+    async fn punch(
+        &mut self,
+        local: SocketAddr,
+        addr: SocketAddr,
+        ms: u64,
+    ) -> Option<Self::Io<'_>> {
+        let listener = reusable_socket(local)?;
+        listener.bind(local).ok()?;
+        let listener = listener.listen(1).ok()?;
+        let connect = async {
+            loop {
+                if let Some(socket) = reusable_socket(local) {
+                    if socket.bind(local).is_ok() {
+                        if let Ok(stream) = socket.connect(addr).await {
+                            return stream;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(PUNCH_RETRY)).await;
+            }
+        };
+        let accept = async {
+            loop {
+                if let Ok((stream, _)) = listener.accept().await {
+                    return stream;
+                }
+            }
+        };
+        let first = async {
+            tokio::select! {
+                stream = connect => stream,
+                stream = accept => stream,
+            }
+        };
+        let stream = tokio::time::timeout(Duration::from_millis(ms), first)
+            .await
+            .ok()?;
         let _ = stream.set_nodelay(true);
         Some(FromTokio::new(stream))
     }
@@ -191,14 +224,6 @@ impl Clock for TokioClock {
 
     async fn sleep(&self, seconds: u64) {
         tokio::time::sleep(Duration::from_secs(seconds)).await;
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.0.elapsed().as_millis() as u64
-    }
-
-    async fn sleep_ms(&self, ms: u64) {
-        tokio::time::sleep(Duration::from_millis(ms)).await;
     }
 }
 
@@ -460,4 +485,78 @@ async fn follow<S: ChainStore>(args: &Args, node: &Node<S>, peer: &str) -> ExitC
         report
     );
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// Two punches on loopback, each from the port of a connection to the same bridge which
+    /// stays open, the second `gap` milliseconds after the first: both get the same connection,
+    /// which carries bytes both ways.
+    fn punch_after(gap: u64) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (from_a, from_b, a, b) = runtime.block_on(async {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bridge = server.local_addr().unwrap();
+            let a_bridge = TcpDialer.connect(bridge).await.unwrap().into_inner();
+            let b_bridge = TcpDialer.connect(bridge).await.unwrap().into_inner();
+            let (a, b) = (
+                a_bridge.local_addr().unwrap(),
+                b_bridge.local_addr().unwrap(),
+            );
+            let mut a_dialer = TcpDialer;
+            let mut b_dialer = TcpDialer;
+            let late = async {
+                tokio::time::sleep(Duration::from_millis(gap)).await;
+                b_dialer.punch(b, a, 3_000).await
+            };
+            let (from_a, from_b) = tokio::join!(a_dialer.punch(a, b, 3_000), late);
+            (
+                from_a
+                    .expect("a connection for a")
+                    .into_inner()
+                    .into_std()
+                    .unwrap(),
+                from_b
+                    .expect("a connection for b")
+                    .into_inner()
+                    .into_std()
+                    .unwrap(),
+                a,
+                b,
+            )
+        });
+        assert_eq!(
+            (from_a.local_addr().unwrap(), from_a.peer_addr().unwrap()),
+            (a, b)
+        );
+        assert_eq!(
+            (from_b.local_addr().unwrap(), from_b.peer_addr().unwrap()),
+            (b, a)
+        );
+        for (mut writer, mut reader) in [(&from_a, &from_b), (&from_b, &from_a)] {
+            writer.set_nonblocking(false).unwrap();
+            reader.set_nonblocking(false).unwrap();
+            writer.write_all(b"ping").unwrap();
+            let mut bytes = [0; 4];
+            reader.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"ping");
+        }
+    }
+
+    #[test]
+    fn a_punch_links_two_ports_at_once() {
+        punch_after(0);
+    }
+
+    #[test]
+    fn a_punch_links_two_ports_started_apart() {
+        punch_after(100);
+        punch_after(1_500);
+    }
 }

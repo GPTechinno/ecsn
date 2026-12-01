@@ -130,8 +130,8 @@ const REQUEST_EVERY: u64 = 30;
 const PUNCH_WINDOW: u64 = 10_000;
 /// Milliseconds of a punch spent toward the partner's own address, when the bridge sends one.
 const LOCAL_PHASE: u64 = 3_000;
-/// Milliseconds before another attempt after a refused one.
-const PUNCH_RETRY: u64 = 250;
+/// Milliseconds a [`Dialer::punch`] waits before connecting again after a refused attempt.
+pub const PUNCH_RETRY: u64 = 250;
 /// The most punches taken in [`PUNCH_PERIOD`] seconds; more are ignored.
 const MAX_PUNCHES: usize = 6;
 const PUNCH_PERIOD: u64 = 600;
@@ -150,14 +150,6 @@ pub trait Clock {
     /// Unix seconds: the time of day, or the best guess until it is known.
     fn unix(&self) -> i64;
     async fn sleep(&self, seconds: u64);
-    /// Monotonic milliseconds, for hole punching: by default, the seconds'.
-    fn now_ms(&self) -> u64 {
-        self.now() * 1000
-    }
-    /// Waits `ms` milliseconds, for hole punching: by default, rounded up to seconds.
-    async fn sleep_ms(&self, ms: u64) {
-        self.sleep(ms.div_ceil(1000)).await
-    }
 }
 
 /// Opens a slot's connections.
@@ -179,17 +171,26 @@ pub trait Dialer {
         let _ = io;
         None
     }
-    /// Opens a TCP connection to `addr` from `local`, the local address of another connection,
-    /// which stays open: a TCP simultaneous open when `addr` connects to `local` at the same
-    /// time. `None` if it fails or is refused; the caller bounds how long it is tried for. By
-    /// default no hole punching: always `None`.
-    async fn connect_from(&mut self, local: SocketAddr, addr: SocketAddr) -> Option<Self::Io<'_>> {
-        let _ = (local, addr);
+    /// Opens a TCP connection between `local`, the local address of another connection, which
+    /// stays open, and `addr`, within `ms` milliseconds: connects from `local` to `addr`, again
+    /// [`PUNCH_RETRY`] milliseconds after each refusal, and meanwhile listens on `local`. The
+    /// first connection made either way is returned. Both ends use the same two ports, so it is
+    /// the same connection for both: one end's connect accepted by the other's listener, or a
+    /// TCP simultaneous open when both connect at once. `None` if none is made. By default no
+    /// hole punching: always `None`.
+    async fn punch(
+        &mut self,
+        local: SocketAddr,
+        addr: SocketAddr,
+        ms: u64,
+    ) -> Option<Self::Io<'_>> {
+        let _ = (local, addr, ms);
         None
     }
 }
 
 /// What the bridge answered about hole punching, for [`Node::run_partners`].
+#[derive(Debug)]
 enum PunchEvent {
     Punch(Punch),
     Fail(PunchFail),
@@ -1135,6 +1136,7 @@ impl<S: ChainStore> Node<S> {
         };
         match event {
             Ok(event) => {
+                debug!("the bridge: {event:?}");
                 let mut events = self.punch_events.borrow_mut();
                 if events.len() < MAX_PUNCH_EVENTS {
                     events.push_back(event);
@@ -1736,41 +1738,30 @@ impl<S: ChainStore> Node<S> {
             local,
             punch.role
         );
-        let start = clock.now_ms();
-        loop {
-            let elapsed = clock.now_ms().saturating_sub(start);
-            if elapsed >= PUNCH_WINDOW {
-                info!(
-                    "partner {}: no connection in {} s",
-                    Short(&partner),
-                    PUNCH_WINDOW / 1000
-                );
+        let phases = match local_phase {
+            Some(addr) => [
+                Some((addr, LOCAL_PHASE)),
+                Some((punch.peer, PUNCH_WINDOW - LOCAL_PHASE)),
+            ],
+            None => [Some((punch.peer, PUNCH_WINDOW)), None],
+        };
+        for (target, ms) in phases.into_iter().flatten() {
+            if let Some(io) = dialer.punch(local, target, ms).await {
+                let mut conn = Connection::new(io, self.config.network);
+                let result = self
+                    .partner_connected(&mut conn, clock, identity, partner, punch.role, random)
+                    .await;
+                if let Err(e) = result {
+                    info!("partner {} toward {target}: {e:?}", Short(&partner));
+                }
                 return;
             }
-            let (target, until) = match local_phase {
-                Some(addr) if elapsed < LOCAL_PHASE => (addr, LOCAL_PHASE),
-                _ => (punch.peer, PUNCH_WINDOW),
-            };
-            match select(
-                dialer.connect_from(local, target),
-                clock.sleep_ms(until - elapsed),
-            )
-            .await
-            {
-                Either::First(Some(io)) => {
-                    let mut conn = Connection::new(io, self.config.network);
-                    let result = self
-                        .partner_connected(&mut conn, clock, identity, partner, punch.role, random)
-                        .await;
-                    if let Err(e) = result {
-                        info!("partner {} at {target}: {e:?}", Short(&partner));
-                    }
-                    return;
-                }
-                Either::First(None) => clock.sleep_ms(PUNCH_RETRY).await,
-                Either::Second(()) => {}
-            }
         }
+        info!(
+            "partner {}: no connection in {} s",
+            Short(&partner),
+            PUNCH_WINDOW / 1000
+        );
     }
 
     /// A punched connection: the v2 handshake as `role`, each side proving its key first
