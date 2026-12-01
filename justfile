@@ -64,18 +64,25 @@ rendezvous:
     @echo target/x86_64-unknown-linux-musl/release/ecsn-rendezvous
 
 # The hole-punching test on a NUCLEO-144 board through its ST-LINK: `board` h743 (NUCLEO-H743ZI2)
-# or f767 (NUCLEO-F767ZI); PUNCH_COORDINATOR, PUNCH_SECRET and PUNCH_PARTNER in the environment.
+# or f767 (NUCLEO-F767ZI), or disco on the emulated STM32H747I-DISCO (in its window);
+# PUNCH_COORDINATOR, PUNCH_SECRET and PUNCH_PARTNER in the environment.
 punch-test board="h743":
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{ board }}" in
         h743) chip=STM32H743ZITx ;;
         f767) chip=STM32F767ZITx ;;
-        *) echo "unknown board {{ board }}: h743 or f767" >&2; exit 1 ;;
+        disco) chip= ;;
+        *) echo "unknown board {{ board }}: h743, f767 or disco" >&2; exit 1 ;;
     esac
+    elf=target/{{ board }}/thumbv7em-none-eabihf/release/ecsn-punch-test
     devenv shell -- bash -c "cd punch-test \
-        && cargo build --release --no-default-features --features {{ board }} --target-dir target/{{ board }} \
-        && probe-rs run --chip $chip target/{{ board }}/thumbv7em-none-eabihf/release/ecsn-punch-test"
+        && cargo build --release --no-default-features --features {{ board }} --target-dir target/{{ board }}"
+    if [ -z "$chip" ]; then
+        cd ecsn-emu-disco && devenv shell -- cargo run --release -- --volatile --elf ../punch-test/$elf
+    else
+        devenv shell -- probe-rs run --chip "$chip" punch-test/$elf
+    fi
 
 # Hole punching between two `ecsn-host` behind real Linux NATs in network namespaces, without root:
 # `mode` two (a NAT each) or same (one NAT), for `seconds`.

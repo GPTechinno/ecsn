@@ -34,6 +34,8 @@ default = ["h743"]
 h743 = ["embassy-stm32/stm32h743zi"]
 # the NUCLEO-F767ZI: an STM32F767ZI at 216 MHz from the ST-LINK's 8 MHz
 f767 = ["embassy-stm32/stm32f767zi", "embassy-stm32/single-bank"]
+# the STM32H747I-DISCO, ECSN's board, on its emulator (`ecsn-emu-disco --elf`)
+disco = ["embassy-stm32/stm32h747xi-cm7"]
 
 [profile.dev]
 opt-level = "s"

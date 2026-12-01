@@ -16,7 +16,8 @@
 //! F767) once registered, green while linked with the partner.
 //!
 //! `just punch-test h743` or `just punch-test f767` builds it and runs it through the board's
-//! ST-LINK; `ecsn-host --key FILE --show-key` makes a key pair. The other end can be
+//! ST-LINK; `just punch-test disco` (`disco`, the STM32H747I-DISCO) runs it on `ecsn-emu-disco`,
+//! whose router proxies its connections through the host; `ecsn-host --key FILE --show-key` makes a key pair. The other end can be
 //! `ecsn-host --coordinator` on a computer instead of a second board.
 
 #![no_std]
@@ -61,6 +62,8 @@ bind_interrupts!(struct Irqs {
 const USER_AGENT: &str = "/ecsn-punch-test:NUCLEO-H743ZI2/";
 #[cfg(feature = "f767")]
 const USER_AGENT: &str = "/ecsn-punch-test:NUCLEO-F767ZI/";
+#[cfg(feature = "disco")]
+const USER_AGENT: &str = "/ecsn-punch-test:STM32H747I-DISCO/";
 
 const COORDINATOR: &str = env!(
     "PUNCH_COORDINATOR",
@@ -90,6 +93,10 @@ struct HeapMemory([MaybeUninit<u8>; HEAP_BYTES]);
 
 static mut HEAP_MEMORY: HeapMemory = HeapMemory([MaybeUninit::uninit(); HEAP_BYTES]);
 
+/// What the H747's two cores share: only the Cortex-M7 runs here, so anywhere in RAM.
+#[cfg(feature = "disco")]
+static SHARED_DATA: MaybeUninit<embassy_stm32::SharedData> = MaybeUninit::uninit();
+
 type Device = Ethernet<'static, ETH, GenericPhy<Sma<'static, ETH_SMA>>>;
 
 #[embassy_executor::task]
@@ -98,7 +105,8 @@ async fn net_task(mut runner: embassy_net::Runner<'static, Device>) -> ! {
 }
 
 /// The H743 at 400 MHz from the HSI, its RNG on the HSI48; the F767 at 216 MHz from the ST-LINK's
-/// 8 MHz, its RNG on the PLL's 48 MHz.
+/// 8 MHz, its RNG on the PLL's 48 MHz; the DISCO's H747 at 400 MHz from its 25 MHz crystal, on its
+/// SMPS.
 fn config() -> embassy_stm32::Config {
     use embassy_stm32::rcc::*;
     let mut config = embassy_stm32::Config::default();
@@ -142,6 +150,30 @@ fn config() -> embassy_stm32::Config {
         config.rcc.ahb_pre = AHBPrescaler::DIV1;
         config.rcc.apb1_pre = APBPrescaler::DIV4;
         config.rcc.apb2_pre = APBPrescaler::DIV2;
+    }
+    #[cfg(feature = "disco")]
+    {
+        config.rcc.supply_config = SupplyConfig::DirectSMPS;
+        config.rcc.hse = Some(Hse {
+            freq: embassy_stm32::time::Hertz(25_000_000),
+            mode: HseMode::Oscillator,
+        });
+        config.rcc.hsi48 = Some(Default::default());
+        config.rcc.pll1 = Some(Pll {
+            source: PllSource::HSE,
+            prediv: PllPreDiv::DIV5,
+            mul: PllMul::MUL160,
+            divp: Some(PllDiv::DIV2),
+            divq: None,
+            divr: None,
+        });
+        config.rcc.sys = Sysclk::PLL1_P;
+        config.rcc.ahb_pre = AHBPrescaler::DIV2;
+        config.rcc.apb1_pre = APBPrescaler::DIV2;
+        config.rcc.apb2_pre = APBPrescaler::DIV2;
+        config.rcc.apb3_pre = APBPrescaler::DIV2;
+        config.rcc.apb4_pre = APBPrescaler::DIV2;
+        config.rcc.voltage_scale = VoltageScale::Scale1;
     }
     config
 }
@@ -290,32 +322,43 @@ async fn coordinator(stack: Stack<'static>) -> SocketAddr {
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
+    #[cfg(not(feature = "disco"))]
     let p = embassy_stm32::init(config());
+    #[cfg(feature = "disco")]
+    let p = embassy_stm32::init_primary(config(), &SHARED_DATA);
     // SAFETY: once, before any allocation, with memory nothing else uses
     unsafe { HEAP.init(core::ptr::addr_of_mut!(HEAP_MEMORY) as usize, HEAP_BYTES) };
     log::init();
     info!("{=str}", USER_AGENT);
 
+    // red, the middle one, green; the DISCO's are lit low (red, orange, green there)
     #[cfg(feature = "h743")]
-    let middle = p.PE1;
+    let (pins, lit) = ((p.PB14, p.PE1, p.PB0), Level::High);
     #[cfg(feature = "f767")]
-    let middle = p.PB7;
+    let (pins, lit) = ((p.PB14, p.PB7, p.PB0), Level::High);
+    #[cfg(feature = "disco")]
+    let (pins, lit) = ((p.PI14, p.PI13, p.PI12), Level::Low);
+    let dark = if lit == Level::High {
+        Level::Low
+    } else {
+        Level::High
+    };
     let leds = RefCell::new([
-        Output::new(p.PB14, Level::High, Speed::Low),
-        Output::new(middle, Level::Low, Speed::Low),
-        Output::new(p.PB0, Level::Low, Speed::Low),
+        Output::new(pins.0, lit, Speed::Low),
+        Output::new(pins.1, dark, Speed::Low),
+        Output::new(pins.2, dark, Speed::Low),
     ]);
     let show = |state: State| {
-        let lit = match state {
+        let on = match state {
             State::Connecting => 0,
             State::Registered | State::Punching => 1,
             State::Linked => 2,
         };
         for (i, led) in leds.borrow_mut().iter_mut().enumerate() {
-            led.set_level(if i == lit { Level::High } else { Level::Low });
+            led.set_level(if i == on { lit } else { dark });
         }
         if state == State::Linked {
-            info!("heap: {=usize} KiB at most", HEAP.peak() >> 10);
+            info!("heap: {=usize} bytes at most", HEAP.peak());
         }
     };
 
@@ -327,6 +370,11 @@ async fn main(spawner: Spawner) {
     let uid = embassy_stm32::uid::uid();
     let mac = [0x02, uid[0], uid[2], uid[4], uid[6], uid[8]];
 
+    // RMII as on the NUCLEO-144 boards, but for TXD1 on the DISCO
+    #[cfg(not(feature = "disco"))]
+    let txd1 = p.PB13;
+    #[cfg(feature = "disco")]
+    let txd1 = p.PG12;
     static PACKETS: StaticCell<PacketQueue<4, 4>> = StaticCell::new();
     let device = Ethernet::new(
         PACKETS.init(PacketQueue::new()),
@@ -337,7 +385,7 @@ async fn main(spawner: Spawner) {
         p.PC4,
         p.PC5,
         p.PG13,
-        p.PB13,
+        txd1,
         p.PG11,
         mac,
         p.ETH_SMA,
