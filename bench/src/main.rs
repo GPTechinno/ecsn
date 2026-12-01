@@ -17,6 +17,7 @@
 extern crate alloc;
 
 mod heap;
+mod sha512;
 
 use alloc::vec::Vec;
 use core::hint::black_box;
@@ -81,7 +82,7 @@ pub unsafe extern "C" fn bitcoin_hashes_sha512_compress(
     state: *mut [u64; 8],
     block: *const [u8; 128],
 ) {
-    unsafe { bitcoin_hashes_1::sha512::compress(&mut *state, &*block) }
+    unsafe { sha512::compress_by8(&mut *state, &*block) }
 }
 
 /// 400 MHz with the buses at 200 MHz, as the firmware: on the DISCO from its 25 MHz crystal and
@@ -222,6 +223,28 @@ fn run(caches: &str, acc: &Accumulator) {
         bitcoin_hashes_1::sha512::compress(black_box(&mut state), black_box(&block));
     });
     info!("  {} cycles a byte", each / 128);
+
+    // the same compression by the other two, checked first
+    let mut expected = [0x6a09_e667_f3bc_c908u64; 8];
+    bitcoin_hashes_1::sha512::compress(&mut expected, &block);
+    for (name, compress) in [
+        (
+            "SHA-512 compression, a loop of 80 rounds",
+            sha512::compress_loop as fn(&mut [u64; 8], &[u8; 128]),
+        ),
+        (
+            "SHA-512 compression, 10 passes of 8 rounds",
+            sha512::compress_by8,
+        ),
+    ] {
+        let mut got = [0x6a09_e667_f3bc_c908u64; 8];
+        compress(&mut got, &block);
+        defmt::assert_eq!(got, expected, "{=str}", name);
+        measure(name, 20_000, |i| {
+            block[0] = i as u8;
+            compress(black_box(&mut state), black_box(&block));
+        });
+    }
 
     let left = BitcoinNodeHash::Some([1; 32]);
     let mut right = [2u8; 32];
