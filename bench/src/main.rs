@@ -1,11 +1,12 @@
 //! Measures what costs in ECSN's work on the Cortex-M7, in core cycles (DWT's CYCCNT), and logs it
 //! through defmt: the firmware's hashes (SHA-256 for headers and transactions, SHA-512/256 for
 //! the accumulator), the accumulator's additions, checks and updates (a proof `build.rs` made),
-//! and the v2 transport's cipher. Everything runs with the instruction cache alone, as the
-//! firmware runs, then with the data cache too. The heap is 384 KiB of the AXI SRAM, so the
-//! data is in internal RAM, where the firmware's is in the SDRAM; the stack is at the end of the
-//! AXI SRAM, as the firmware's, or of the DTCM with the `dtcm-stack` feature. It ends on a
-//! breakpoint, which ends `probe-rs run` and ecsn-emu-disco's headless run.
+//! the v2 transport's cipher, and with the `scripts` feature Bitcoin Core's script interpreter on
+//! transactions `build.rs` signed (P2WPKH, P2TR by the key). Everything runs with the instruction
+//! cache alone, as the firmware runs, then with the data cache too. The heap is 384 KiB of the AXI
+//! SRAM, so the data is in internal RAM, where the firmware's is in the SDRAM; the stack is at the
+//! end of the AXI SRAM, or of the DTCM with the `dtcm-stack` feature, as the firmware's. It ends on
+//! a breakpoint, which ends `probe-rs run` and ecsn-emu-disco's headless run.
 //!
 //! - NUCLEO-H743ZI2: `cargo run --release`.
 //! - The emulated board: `cargo build --release --no-default-features --features disco`, then
@@ -16,6 +17,8 @@
 
 extern crate alloc;
 
+#[cfg(feature = "scripts")]
+mod cxx;
 mod heap;
 mod sha512;
 
@@ -299,12 +302,59 @@ fn run(caches: &str, acc: &Accumulator) {
         each / (targets + acc.adds.len() as u32)
     );
 
+    #[cfg(feature = "scripts")]
+    scripts();
+
     let mut buffer = [0u8; 4096];
     let each = measure("ChaCha20-Poly1305 (4,096 bytes)", 200, |i| {
         let cipher = ChaCha20Poly1305::new(Key::new([7; 32]), Nonce::new([i as u8; 12]));
         black_box(cipher.encrypt(black_box(&mut buffer), None));
     });
     info!("  {} cycles a byte", each / 4096);
+}
+
+/// The transactions `build.rs` signed, their scripts checked by Bitcoin Core's interpreter under
+/// the flags of a block after Taproot: the cycles an input takes.
+#[cfg(feature = "scripts")]
+fn scripts() {
+    use bitcoin::{Amount, ScriptBuf, TxOut};
+
+    static SIGNED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/scripts.bin"));
+    let mut at = 0;
+    let u32_at = |at: &mut usize| {
+        let v = u32::from_le_bytes(unwrap!(SIGNED[*at..*at + 4].try_into()));
+        *at += 4;
+        v
+    };
+    for _ in 0..u32_at(&mut at) {
+        let kind = u32_at(&mut at);
+        let len = u32_at(&mut at) as usize;
+        let tx = &SIGNED[at..at + len];
+        at += len;
+        let spent: Vec<TxOut> = (0..u32_at(&mut at))
+            .map(|_| {
+                let value = u64::from_le_bytes(unwrap!(SIGNED[at..at + 8].try_into()));
+                at += 8;
+                let len = u32_at(&mut at) as usize;
+                let script = ScriptBuf::from(SIGNED[at..at + len].to_vec());
+                at += len;
+                TxOut {
+                    value: Amount::from_sat(value),
+                    script_pubkey: script,
+                }
+            })
+            .collect();
+        let inputs = spent.len() as u32;
+        let name = if kind == 0 {
+            "scripts, P2WPKH (ECDSA)"
+        } else {
+            "scripts, P2TR by the key (Schnorr)"
+        };
+        let each = measure(name, 3, |_| {
+            defmt::assert!(ecsn_consensus::verify_scripts(black_box(tx), &spent, 0x20e15).is_ok());
+        });
+        info!("  {} inputs: {} cycles an input", inputs, each / inputs);
+    }
 }
 
 #[cortex_m_rt::entry]
@@ -315,6 +365,11 @@ fn main() -> ! {
     let _p = embassy_stm32::init(config());
     // SAFETY: once, before any allocation, with memory nothing else uses
     unsafe { HEAP.init(core::ptr::addr_of_mut!(HEAP_MEMORY) as usize, HEAP_BYTES) };
+    // SAFETY: once, the heap ready, before the script interpreter runs
+    #[cfg(feature = "scripts")]
+    unsafe {
+        cxx::run_constructors()
+    };
 
     let mut core = unwrap!(cortex_m::Peripherals::take());
     core.DCB.enable_trace();

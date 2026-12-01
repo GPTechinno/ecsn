@@ -21,10 +21,15 @@ bitcoin_hashes = { version = "0.14.101", default-features = false, features = ["
 bitcoin_hashes_1 = { package = "bitcoin_hashes", version = "1.1", default-features = false, features = ["sha512-extern"] }
 rustreexo = { version = "0.7.0", default-features = false }
 chacha20-poly1305 = { version = "0.1.2", default-features = false }
+# the `scripts` feature: Bitcoin Core's script interpreter, as the firmware's, and the outputs spent
+ecsn-consensus = { path = "../ecsn-consensus", optional = true }
+bitcoin = { version = "0.32.8", default-features = false, optional = true }
 
 [build-dependencies]
 # with std, to make the accumulator and proof measured
 rustreexo = "0.7.0"
+# with std, to sign the transactions whose scripts are checked
+bitcoin = { version = "0.32.8", features = ["std"] }
 
 [features]
 default = ["nucleo"]
@@ -34,6 +39,9 @@ nucleo = ["embassy-stm32/stm32h743zi"]
 disco = ["embassy-stm32/stm32h747xi-cm7"]
 # the stack at the end of the DTCM (128 KiB, no wait state, not cached) instead of the AXI SRAM
 dtcm-stack = []
+# Bitcoin Core's script interpreter over signed transactions (`build.rs`): Arm's C++ runtime
+# (arm-none-eabi-g++, its newlib) and 2 MB of flash, as the firmware's `scripts`
+scripts = ["dep:ecsn-consensus", "dep:bitcoin"]
 
 [profile.dev]
 opt-level = "s"
@@ -52,8 +60,13 @@ opt-level = 3
 [profile.release.package.bitcoin_hashes]
 opt-level = 3
 
+[profile.release.package.bitcoinconsensus]
+opt-level = 3
+
 # the firmware's, for the same code
 [patch.crates-io]
 bitcoin_hashes = { git = "https://github.com/GPTechinno/rust-bitcoin", branch = "hashes-sha256-extern" }
+bitcoin-io = { git = "https://github.com/GPTechinno/rust-bitcoin", branch = "hashes-sha256-extern" }
 bitcoin_hashes_1 = { package = "bitcoin_hashes", git = "https://github.com/GPTechinno/rust-bitcoin", branch = "hashes-1.1-sha512-extern" }
 rustreexo = { git = "https://github.com/GPTechinno/rustreexo", branch = "proof-memory" }
+bitcoinconsensus = { git = "https://github.com/GPTechinno/rust-bitcoinconsensus", branch = "verify-transaction" }

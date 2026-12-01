@@ -51,10 +51,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "base58ck"
+version = "0.1.101"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "365c0acd5b2e8dd0111a46c4faea83fb3cfb6e39a49a7c73a06e090db7b2eff0"
+dependencies = [
+ "bitcoin_hashes 0.14.101",
+]
+
+[[package]]
+name = "bech32"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32637268377fc7b10a8c6d51de3e7fba1ce5dd371a96e342b34e6078db558e7f"
+
+[[package]]
 name = "bit_field"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb2907cc03d08cdb1c6724ad0670ce67c4a71e1c45a6d7635224011714cfc4b1"
+
+[[package]]
+name = "bitcoin"
+version = "0.32.102"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb0ce8bd5baaa0d303a19915a6d93afed161f528654e42da2a7a97d05c59499a"
+dependencies = [
+ "base58ck",
+ "bech32",
+ "bitcoin-io 0.1.101",
+ "bitcoin-units",
+ "bitcoin_hashes 0.14.101",
+ "hex-conservative 0.2.3",
+ "hex_lit",
+ "secp256k1",
+]
 
 [[package]]
 name = "bitcoin-consensus-encoding"
@@ -94,6 +125,14 @@ checksum = "e8bea3a9f0cfece4564e37cb49a38cc245ca5184719e50d7d0dda3268722c4e2"
 
 [[package]]
 name = "bitcoin-io"
+version = "0.1.101"
+source = "git+https://github.com/GPTechinno/rust-bitcoin?branch=hashes-sha256-extern#2d1c93d7fe2d43066220cedbbd6d32fa9950eed7"
+dependencies = [
+ "bitcoin-consensus-encoding 1.3.0",
+]
+
+[[package]]
+name = "bitcoin-io"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949f56a93c642b41dc6eb2969abda0955c80ac750a3cc65a24ba040f34dfb0c"
@@ -104,10 +143,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitcoin-units"
+version = "0.1.102"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d10cadede5bae3ffa1e712637e51ec9a06315bb9e539aef8c798c44694cac6d"
+dependencies = [
+ "bitcoin-consensus-encoding 1.3.0",
+]
+
+[[package]]
 name = "bitcoin_hashes"
 version = "0.14.101"
 source = "git+https://github.com/GPTechinno/rust-bitcoin?branch=hashes-sha256-extern#2d1c93d7fe2d43066220cedbbd6d32fa9950eed7"
 dependencies = [
+ "bitcoin-io 0.1.101",
  "hex-conservative 0.2.3",
 ]
 
@@ -119,6 +168,14 @@ dependencies = [
  "bitcoin-consensus-encoding 1.1.0",
  "bitcoin-internals 0.6.0 (git+https://github.com/GPTechinno/rust-bitcoin?branch=hashes-1.1-sha512-extern)",
  "hex-conservative 1.3.0",
+]
+
+[[package]]
+name = "bitcoinconsensus"
+version = "0.106.0+26.0"
+source = "git+https://github.com/GPTechinno/rust-bitcoinconsensus?branch=verify-transaction#70851f1dfcf53b6a21d0e8130da10ba35ea4ee85"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -153,6 +210,16 @@ name = "byteorder"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
+
+[[package]]
+name = "cc"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
+dependencies = [
+ "find-msvc-tools",
+ "shlex",
+]
 
 [[package]]
 name = "cfg-if"
@@ -287,6 +354,7 @@ dependencies = [
 name = "ecsn-bench"
 version = "0.1.0"
 dependencies = [
+ "bitcoin",
  "bitcoin_hashes 0.14.101",
  "bitcoin_hashes 1.1.0",
  "chacha20-poly1305",
@@ -295,10 +363,19 @@ dependencies = [
  "critical-section",
  "defmt 1.2.0",
  "defmt-rtt",
+ "ecsn-consensus",
  "embassy-stm32",
  "panic-probe",
  "rlsf",
  "rustreexo",
+]
+
+[[package]]
+name = "ecsn-consensus"
+version = "0.1.0"
+dependencies = [
+ "bitcoin",
+ "bitcoinconsensus",
 ]
 
 [[package]]
@@ -565,6 +642,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "find-msvc-tools"
+version = "0.1.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
+
+[[package]]
 name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -644,6 +727,12 @@ checksum = "271e0d19bcb473b6675739a2b536076b24a082316cb5199ad918edce10c599e8"
 dependencies = [
  "arrayvec",
 ]
+
+[[package]]
+name = "hex_lit"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3011d1213f159867b13cfd6ac92d2cd5f1345762c63be3554e84092d85a50bbd"
 
 [[package]]
 name = "libc"
@@ -794,7 +883,7 @@ name = "rustreexo"
 version = "0.7.0"
 source = "git+https://github.com/GPTechinno/rustreexo?branch=proof-memory#a0fefdc18c09b01b03d288688edd0a85d4dc96ab"
 dependencies = [
- "bitcoin-io",
+ "bitcoin-io 0.6.0",
  "bitcoin_hashes 1.1.0",
  "foldhash",
  "hashbrown",
@@ -812,6 +901,25 @@ name = "sdio-host"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b328e2cb950eeccd55b7f55c3a963691455dcd044cfb5354f0c5e68d2c2d6ee2"
+
+[[package]]
+name = "secp256k1"
+version = "0.29.100"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa163bcf53957be4beb29c82e6ea07c604dc6e27b7bd904ab8163dfb4ee9a3a9"
+dependencies = [
+ "bitcoin_hashes 0.14.101",
+ "secp256k1-sys",
+]
+
+[[package]]
+name = "secp256k1-sys"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4387882333d3aa8cb20530a17c69a3752e97837832f34f6dccc760e715001d9"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "semver"
@@ -857,6 +965,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "shlex"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "stable_deref_trait"
