@@ -32,6 +32,8 @@ default = ["nucleo"]
 nucleo = ["embassy-stm32/stm32h743zi"]
 # the STM32H747I-DISCO's Cortex-M7 as the firmware sets it up, for ecsn-emu-disco
 disco = ["embassy-stm32/stm32h747xi-cm7"]
+# the stack at the end of the DTCM (128 KiB, no wait state, not cached) instead of the AXI SRAM
+dtcm-stack = []
 
 [profile.dev]
 opt-level = "s"

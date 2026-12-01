@@ -3,8 +3,9 @@
 //! the accumulator), the accumulator's additions, checks and updates (a proof `build.rs` made),
 //! and the v2 transport's cipher. Everything runs with the instruction cache alone, as the
 //! firmware runs, then with the data cache too. The heap is 384 KiB of the AXI SRAM, so the
-//! data is in internal RAM, where the firmware's is in the SDRAM. It ends on a breakpoint, which
-//! ends `probe-rs run` and ecsn-emu-disco's headless run.
+//! data is in internal RAM, where the firmware's is in the SDRAM; the stack is at the end of the
+//! AXI SRAM, as the firmware's, or of the DTCM with the `dtcm-stack` feature. It ends on a
+//! breakpoint, which ends `probe-rs run` and ecsn-emu-disco's headless run.
 //!
 //! - NUCLEO-H743ZI2: `cargo run --release`.
 //! - The emulated board: `cargo build --release --no-default-features --features disco`, then
@@ -300,6 +301,12 @@ fn main() -> ! {
     info!(
         "ecsn-bench on the {=str}, the core at {} MHz",
         BOARD, CPU_MHZ
+    );
+    let sp = cortex_m::register::msp::read();
+    info!(
+        "stack in the {=str}, at {=u32:#010x}",
+        if sp < 0x2400_0000 { "DTCM" } else { "AXI SRAM" },
+        sp
     );
 
     let acc = accumulator();

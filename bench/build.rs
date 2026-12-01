@@ -1,6 +1,8 @@
-//! The linker scripts, and the accumulator and proof the benchmarks check, made here with
-//! rustreexo: an accumulator of `LEAVES` leaves, a proof of `TARGETS` of them, the hashes of those
-//! and `ADDS` leaves to add, checked here, then written to `accumulator.bin` in `OUT_DIR`:
+//! The memory map (`memory.x` from `memory.x.in`, the stack at the end of the DTCM with the
+//! `dtcm-stack` feature), the linker scripts, and the accumulator and proof the benchmarks check,
+//! made here with rustreexo: an accumulator of `LEAVES` leaves, a proof of `TARGETS` of them, the
+//! hashes of those and `ADDS` leaves to add, checked here, then written to `accumulator.bin` in
+//! `OUT_DIR`:
 //!
 //! - the accumulator's leaves (u64) and roots (u32 count, then 32 bytes each);
 //! - the proof's targets (u32 count, then u64 each) and hashes (u32 count, then 32 bytes each);
@@ -45,7 +47,16 @@ fn put_hashes(out: &mut Vec<u8>, hashes: &[BitcoinNodeHash]) {
 fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=memory.x");
+    println!("cargo:rerun-if-changed=memory.x.in");
+    // `memory.x` only in OUT_DIR: the linker would take one beside the manifest first
+    let mut memory = fs::read_to_string("memory.x.in").expect("memory.x.in");
+    if env::var_os("CARGO_FEATURE_DTCM_STACK").is_some() {
+        memory.push_str(
+            "\n_stack_start = ORIGIN(DTCM) + LENGTH(DTCM);\n_stack_end = ORIGIN(DTCM);\n",
+        );
+    }
+    fs::write(out.join("memory.x"), memory).expect("memory.x");
+    println!("cargo:rustc-link-search={}", out.display());
     println!("cargo:rustc-link-arg-bins=--nmagic");
     println!("cargo:rustc-link-arg-bins=-Tlink.x");
     println!("cargo:rustc-link-arg-bins=-Tdefmt.x");
