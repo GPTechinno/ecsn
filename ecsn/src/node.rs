@@ -53,6 +53,9 @@ use crate::p2p::{
     self, inv, services, Connection, GetUtreexoProof, Inventory, Message, NetAddress, UtreexoTx,
     Version, MAX_HEADERS, PROTOCOL_VERSION,
 };
+use crate::punch::{
+    self, Key, Partners, Punch, PunchAuth, PunchFail, PunchReg, PunchRole, Rendezvous, Short, Slot,
+};
 use crate::scripts::{self, ScriptRules, VerifyScripts};
 
 /// What the node is set up with.
@@ -121,6 +124,24 @@ const HEADERS_TIMEOUT: u64 = 15;
 /// The most transactions asked of the bridge and not here yet.
 const MAX_ASKED: usize = 5000;
 
+/// Seconds between two `rendezvous` for a partner not linked.
+const REQUEST_EVERY: u64 = 30;
+/// Milliseconds a punch is tried for.
+const PUNCH_WINDOW: u64 = 10_000;
+/// Milliseconds of a punch spent toward the partner's own address, when the bridge sends one.
+const LOCAL_PHASE: u64 = 3_000;
+/// Milliseconds before another attempt after a refused one.
+const PUNCH_RETRY: u64 = 250;
+/// The most punches taken in [`PUNCH_PERIOD`] seconds; more are ignored.
+const MAX_PUNCHES: usize = 6;
+const PUNCH_PERIOD: u64 = 600;
+/// Seconds a partner has to prove its key on a punched connection.
+const AUTH_TIMEOUT: u64 = 10;
+/// Seconds between two pings on a partner's link, which keep the NAT mappings.
+const PARTNER_PING: u64 = 60;
+/// The most answers of the bridge about punches waiting for [`Node::run_partners`].
+const MAX_PUNCH_EVENTS: usize = 8;
+
 /// What the node needs to wait and to tell the time.
 #[allow(async_fn_in_trait)]
 pub trait Clock {
@@ -129,6 +150,14 @@ pub trait Clock {
     /// Unix seconds: the time of day, or the best guess until it is known.
     fn unix(&self) -> i64;
     async fn sleep(&self, seconds: u64);
+    /// Monotonic milliseconds, for hole punching: by default, the seconds'.
+    fn now_ms(&self) -> u64 {
+        self.now() * 1000
+    }
+    /// Waits `ms` milliseconds, for hole punching: by default, rounded up to seconds.
+    async fn sleep_ms(&self, ms: u64) {
+        self.sleep(ms.div_ceil(1000)).await
+    }
 }
 
 /// Opens a slot's connections.
@@ -142,6 +171,28 @@ pub trait Dialer {
     async fn connect(&mut self, addr: SocketAddr) -> Option<Self::Io<'_>>;
     /// 64 random bytes, for the keys of a v2 connection.
     fn random(&mut self) -> [u8; 64];
+    /// Our own address and port of a connection, if known: hole punching goes from it.
+    fn local_addr<'a>(io: &Self::Io<'a>) -> Option<SocketAddr>
+    where
+        Self: 'a,
+    {
+        let _ = io;
+        None
+    }
+    /// Opens a TCP connection to `addr` from `local`, the local address of another connection,
+    /// which stays open: a TCP simultaneous open when `addr` connects to `local` at the same
+    /// time. `None` if it fails or is refused; the caller bounds how long it is tried for. By
+    /// default no hole punching: always `None`.
+    async fn connect_from(&mut self, local: SocketAddr, addr: SocketAddr) -> Option<Self::Io<'_>> {
+        let _ = (local, addr);
+        None
+    }
+}
+
+/// What the bridge answered about hole punching, for [`Node::run_partners`].
+enum PunchEvent {
+    Punch(Punch),
+    Fail(PunchFail),
 }
 
 /// Resolves the DNS seeds.
@@ -328,6 +379,10 @@ pub enum Error<E> {
     NotABridge,
     /// An ordinary peer sent a header that is not valid.
     InvalidHeader,
+    /// A punched connection's peer did not prove the partner's key first.
+    NotThePartner,
+    /// A punched connection's peer did not prove its key in time.
+    NoAuth,
 }
 
 impl<E> Error<E> {
@@ -335,7 +390,8 @@ impl<E> Error<E> {
     pub fn outcome(&self) -> Outcome {
         match self {
             Self::P2p(p2p::Error::Io(_) | p2p::Error::Closed) => Outcome::Ended,
-            Self::P2p(_) | Self::InvalidHeader => Outcome::Misbehaved,
+            Self::P2p(_) | Self::InvalidHeader | Self::NotThePartner => Outcome::Misbehaved,
+            Self::NoAuth => Outcome::Unreached,
             Self::NotABridge => Outcome::WrongRole,
             // ours, or the best chain changed under the sync (another peer's headers)
             Self::Chain(BlockchainError::Database(_))
@@ -381,6 +437,18 @@ pub struct Node<S: ChainStore> {
     /// The transactions asked of the bridge, until they come, it has them no more, or the next
     /// block.
     asked: RefCell<BTreeSet<Txid>>,
+    /// Our key and the partners linked with through the bridge ([`Node::set_partners`]).
+    partners: Option<Partners>,
+    /// Our own address of the bridge's connection, where its NAT mapping is: punches go from it.
+    bridge_local: Cell<Option<SocketAddr>>,
+    /// The bridge coordinates hole punching and has our slots.
+    rendezvous: Cell<bool>,
+    /// Messages for the bridge's connection to send (`rendezvous` requests), once following.
+    outbox: RefCell<VecDeque<Message>>,
+    outbox_ready: Notify,
+    /// The bridge's answers about punches, for [`Node::run_partners`].
+    punch_events: RefCell<VecDeque<PunchEvent>>,
+    punch_ready: Notify,
 }
 
 impl<S: ChainStore> Node<S> {
@@ -408,7 +476,20 @@ impl<S: ChainStore> Node<S> {
             mempool: RefCell::new(mempool),
             scripts,
             asked: RefCell::new(BTreeSet::new()),
+            partners: None,
+            bridge_local: Cell::new(None),
+            rendezvous: Cell::new(false),
+            outbox: RefCell::new(VecDeque::new()),
+            outbox_ready: Notify::default(),
+            punch_events: RefCell::new(VecDeque::new()),
+            punch_ready: Notify::default(),
         })
+    }
+
+    /// Links with `partners` through a bridge that coordinates hole punching
+    /// ([`crate::punch`]), with [`Node::run_partners`] running beside the slots.
+    pub fn set_partners(&mut self, partners: Partners) {
+        self.partners = Some(partners);
     }
 
     pub fn chain(&self) -> &ChainState<S> {
@@ -972,12 +1053,13 @@ impl<S: ChainStore> Node<S> {
         })
         .await?;
         conn.send(&Message::GetAddr).await?;
+        self.register_slots(conn, &version).await?;
         self.sync(conn).await?;
         loop {
             // blocks announced during the last sync, or since
             if !self.news.is_set() {
-                match select(conn.recv(), self.news.wait()).await {
-                    Either::First(message) => match message? {
+                match select3(conn.recv(), self.news.wait(), self.outbox_ready.wait()).await {
+                    Either3::First(message) => match message? {
                         Message::Ping(nonce) => conn.send(&Message::Pong(nonce)).await?,
                         Message::UtreexoTx(utx) => self.take_transaction(utx),
                         message => {
@@ -989,12 +1071,77 @@ impl<S: ChainStore> Node<S> {
                             }
                         }
                     },
-                    Either::Second(()) => {}
+                    Either3::Second(()) => {}
+                    Either3::Third(()) => {
+                        self.outbox_ready.take();
+                        let messages: Vec<Message> = self.outbox.borrow_mut().drain(..).collect();
+                        for message in messages {
+                            conn.send(&message).await?;
+                        }
+                    }
                 }
             }
             if self.news.take() {
                 self.sync(conn).await?;
             }
+        }
+    }
+
+    /// Registers our slots toward our partners with a bridge that coordinates hole punching.
+    async fn register_slots<T: Read + Write>(
+        &self,
+        conn: &mut Connection<T>,
+        version: &Version,
+    ) -> Result<(), Error<T::Error>> {
+        let Some(partners) = &self.partners else {
+            return Ok(());
+        };
+        if version.services & punch::NODE_RENDEZVOUS == 0 {
+            info!("the bridge does not coordinate hole punching: no partner links through it");
+            return Ok(());
+        }
+        let magic = self.config.network.magic().to_bytes();
+        let slots: Vec<Slot> = partners
+            .keys
+            .iter()
+            .take(punch::MAX_SLOTS)
+            .filter_map(|key| partners.identity.slot_toward(key, magic))
+            .collect();
+        conn.send(
+            &PunchReg {
+                slots,
+                local: self.bridge_local.get(),
+            }
+            .message(),
+        )
+        .await?;
+        self.rendezvous.set(true);
+        info!(
+            "the bridge coordinates hole punching: registered for {} partners",
+            partners.keys.len().min(punch::MAX_SLOTS)
+        );
+        Ok(())
+    }
+
+    /// Keeps an answer of the bridge about a punch for [`Node::run_partners`].
+    fn punch_event(&self, command: &[u8; 12], payload: &[u8]) {
+        if self.partners.is_none() {
+            return;
+        }
+        let event = if *command == punch::PUNCH {
+            Punch::decode(payload).map(PunchEvent::Punch)
+        } else {
+            PunchFail::decode(payload).map(PunchEvent::Fail)
+        };
+        match event {
+            Ok(event) => {
+                let mut events = self.punch_events.borrow_mut();
+                if events.len() < MAX_PUNCH_EVENTS {
+                    events.push_back(event);
+                    self.punch_ready.notify();
+                }
+            }
+            Err(e) => warn!("the bridge's punch message does not decode: {e:?}"),
         }
     }
 
@@ -1264,6 +1411,11 @@ impl<S: ChainStore> Node<S> {
                     .count();
                 debug!("{} addresses, {added} new", list.len());
             }
+            Message::Other { command, payload }
+                if *command == punch::PUNCH || *command == punch::PUNCHFAIL =>
+            {
+                self.punch_event(command, payload)
+            }
             _ => {}
         }
     }
@@ -1321,6 +1473,10 @@ impl<S: ChainStore> Node<S> {
                     debug!("{name} {addr}: not reached");
                     break Outcome::Unreached;
                 };
+                if role == Role::Bridge {
+                    self.bridge_local.set(D::local_addr(&io));
+                    self.rendezvous.set(false);
+                }
                 let mut conn =
                     Connection::with_buffer(io, self.config.network, core::mem::take(&mut buffer));
                 let now = clock.unix();
@@ -1401,6 +1557,10 @@ impl<S: ChainStore> Node<S> {
                 };
             };
             self.slot_closed(slot);
+            if role == Role::Bridge {
+                self.bridge_local.set(None);
+                self.rendezvous.set(false);
+            }
             self.book.borrow_mut().release(addr, outcome, clock.now());
             clock.sleep(1).await;
         }
@@ -1439,6 +1599,233 @@ impl<S: ChainStore> Node<S> {
                 since = clock.now();
             } else if clock.now() - since >= HEADERS_TIMEOUT {
                 return;
+            }
+        }
+    }
+
+    /// Links with the partners ([`Node::set_partners`]) through the bridge, when it coordinates
+    /// hole punching: once following, asks it every [`REQUEST_EVERY`] seconds for each partner
+    /// whose key sorts after ours, punches when it says so (for our requests and our slots),
+    /// then keeps the partner's link open until it ends. One link at a time. Without partners it
+    /// waits forever.
+    pub async fn run_partners<D: Dialer, C: Clock>(&self, dialer: &mut D, clock: &C) -> ! {
+        let Some(partners) = &self.partners else {
+            loop {
+                pending::<()>().await;
+            }
+        };
+        let identity = &partners.identity;
+        let magic = self.config.network.magic().to_bytes();
+        // our slots, to tell which partner a punch for one of them is for
+        let registered: BTreeMap<Slot, Key> = partners
+            .keys
+            .iter()
+            .filter_map(|key| Some((identity.slot_toward(key, magic)?, *key)))
+            .collect();
+        // our requests not answered: nonce, then the partner and when
+        let mut asked: BTreeMap<u64, (Key, u64)> = BTreeMap::new();
+        let mut last_asked: BTreeMap<Key, u64> = BTreeMap::new();
+        // when the recent punches were taken
+        let mut taken: VecDeque<u64> = VecDeque::new();
+        loop {
+            let now = clock.now();
+            asked.retain(|_, (_, at)| now - *at < REQUEST_EVERY);
+            if self.rendezvous.get() && self.status.borrow().phase == Phase::Following {
+                for key in partners.keys.iter().filter(|key| identity.requests(key)) {
+                    if last_asked
+                        .get(key)
+                        .is_some_and(|at| now - at < REQUEST_EVERY)
+                    {
+                        continue;
+                    }
+                    let Some(slot) = identity.partner_slot(key, magic) else {
+                        continue;
+                    };
+                    let random = dialer.random();
+                    let mut nonce = [0; 8];
+                    nonce.copy_from_slice(&random[..8]);
+                    let nonce = u64::from_le_bytes(nonce);
+                    let request = Rendezvous {
+                        nonce,
+                        slot,
+                        local: self.bridge_local.get(),
+                    };
+                    self.outbox.borrow_mut().push_back(request.message());
+                    self.outbox_ready.notify();
+                    asked.insert(nonce, (*key, now));
+                    last_asked.insert(*key, now);
+                    debug!("partner {}: asked the bridge for it", Short(key));
+                }
+            }
+            if !self.punch_ready.is_set() {
+                select(self.punch_ready.wait(), clock.sleep(1)).await;
+            }
+            self.punch_ready.take();
+            let events: Vec<PunchEvent> = self.punch_events.borrow_mut().drain(..).collect();
+            for event in events {
+                let punch = match event {
+                    PunchEvent::Fail(fail) => {
+                        if let Some((key, _)) = asked.remove(&fail.nonce) {
+                            info!(
+                                "partner {}: the bridge did not pair us ({:?})",
+                                Short(&key),
+                                fail.reason
+                            );
+                        }
+                        continue;
+                    }
+                    PunchEvent::Punch(punch) => punch,
+                };
+                let partner = match punch.role {
+                    PunchRole::Initiator => asked.remove(&punch.nonce).map(|(key, _)| key),
+                    PunchRole::Responder => registered.get(&punch.slot).copied(),
+                };
+                let Some(partner) = partner else {
+                    debug!("a punch for none of our requests or slots: ignored");
+                    continue;
+                };
+                let now = clock.now();
+                while taken.front().is_some_and(|at| now - at >= PUNCH_PERIOD) {
+                    taken.pop_front();
+                }
+                if taken.len() >= MAX_PUNCHES {
+                    warn!(
+                        "partner {}: {MAX_PUNCHES} punches in {} min already, ignored",
+                        Short(&partner),
+                        PUNCH_PERIOD / 60
+                    );
+                    continue;
+                }
+                taken.push_back(now);
+                let Some(local) = self.bridge_local.get() else {
+                    warn!(
+                        "partner {}: our address of the bridge's connection is unknown, no punch",
+                        Short(&partner)
+                    );
+                    continue;
+                };
+                self.partner_link(dialer, clock, identity, partner, &punch, local)
+                    .await;
+                last_asked.insert(partner, clock.now());
+                // what came during the link is stale
+                self.punch_events.borrow_mut().clear();
+                break;
+            }
+        }
+    }
+
+    /// Punches through to `partner` as `punch` says, from `local`, then keeps its link open
+    /// until it ends.
+    async fn partner_link<D: Dialer, C: Clock>(
+        &self,
+        dialer: &mut D,
+        clock: &C,
+        identity: &punch::Identity,
+        partner: Key,
+        punch: &Punch,
+        local: SocketAddr,
+    ) {
+        let random = dialer.random();
+        // toward the partner's own address first when the bridge sends it (both behind the same
+        // NAT), unless that address is ours
+        let local_phase = punch.peer_local.filter(|addr| addr.ip() != local.ip());
+        info!(
+            "partner {}: punching to {} from {} ({:?})",
+            Short(&partner),
+            punch.peer,
+            local,
+            punch.role
+        );
+        let start = clock.now_ms();
+        loop {
+            let elapsed = clock.now_ms().saturating_sub(start);
+            if elapsed >= PUNCH_WINDOW {
+                info!(
+                    "partner {}: no connection in {} s",
+                    Short(&partner),
+                    PUNCH_WINDOW / 1000
+                );
+                return;
+            }
+            let (target, until) = match local_phase {
+                Some(addr) if elapsed < LOCAL_PHASE => (addr, LOCAL_PHASE),
+                _ => (punch.peer, PUNCH_WINDOW),
+            };
+            match select(
+                dialer.connect_from(local, target),
+                clock.sleep_ms(until - elapsed),
+            )
+            .await
+            {
+                Either::First(Some(io)) => {
+                    let mut conn = Connection::new(io, self.config.network);
+                    let result = self
+                        .partner_connected(&mut conn, clock, identity, partner, punch.role, random)
+                        .await;
+                    if let Err(e) = result {
+                        info!("partner {} at {target}: {e:?}", Short(&partner));
+                    }
+                    return;
+                }
+                Either::First(None) => clock.sleep_ms(PUNCH_RETRY).await,
+                Either::Second(()) => {}
+            }
+        }
+    }
+
+    /// A punched connection: the v2 handshake as `role`, each side proving its key first
+    /// (`punchauth`), the versions, then pings until it ends. Returns only on an error.
+    async fn partner_connected<T: Read + Write, C: Clock>(
+        &self,
+        conn: &mut Connection<T>,
+        clock: &C,
+        identity: &punch::Identity,
+        partner: Key,
+        role: PunchRole,
+        random: [u8; 64],
+    ) -> Result<(), Error<T::Error>> {
+        let setup = async {
+            conn.start_v2(role.bip324(), random).await?;
+            let Some(session) = conn.session_id() else {
+                return Err(Error::NotThePartner);
+            };
+            conn.send(&identity.auth(&session, role).message()).await?;
+            let Message::Other { command, payload } = next(conn).await? else {
+                return Err(Error::NotThePartner);
+            };
+            let proven = command == punch::PUNCHAUTH
+                && PunchAuth::decode(&payload)
+                    .is_ok_and(|auth| auth.proves(&partner, &session, role.other()));
+            if !proven {
+                return Err(Error::NotThePartner);
+            }
+            self.handshake(conn, clock.unix()).await
+        };
+        let version = match select(setup, clock.sleep(AUTH_TIMEOUT)).await {
+            Either::First(version) => version?,
+            Either::Second(()) => return Err(Error::NoAuth),
+        };
+        info!(
+            "partner {}: linked, {} height {}",
+            Short(&partner),
+            version.user_agent,
+            version.start_height
+        );
+        let mut pings = 0u64;
+        loop {
+            match select(conn.recv(), clock.sleep(PARTNER_PING)).await {
+                Either::First(message) => match message? {
+                    Message::Ping(nonce) => conn.send(&Message::Pong(nonce)).await?,
+                    message => debug!(
+                        "partner {}: {}",
+                        Short(&partner),
+                        String::from_utf8_lossy(&message.command()).trim_end_matches('\0')
+                    ),
+                },
+                Either::Second(()) => {
+                    pings += 1;
+                    conn.send(&Message::Ping(pings)).await?;
+                }
             }
         }
     }

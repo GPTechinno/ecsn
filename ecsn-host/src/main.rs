@@ -17,20 +17,22 @@ mod heap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::Network;
 use clap::Parser;
 use ecsn::node::{Clock, Config, Dialer, Node, Resolver, Role, Source};
 use ecsn::p2p::{default_port, Connection};
+use ecsn::punch::{Identity, Partners};
 use ecsn::store::{FlashChainStore, MemChainStore};
 use embedded_io_adapters::tokio_1::FromTokio;
 use file_flash::FileFlash;
 use floresta_chain::{BlockchainInterface, ChainParams, ChainStore};
 use futures::future::join_all;
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -88,19 +90,41 @@ struct Args {
     /// written each minute it changed)
     #[arg(long)]
     book: Option<PathBuf>,
+    /// With `--follow`: the node's key for partner links, a secret key in hex in this file
+    /// (created if missing); its public key is logged at the start
+    #[arg(long, value_name = "FILE")]
+    key: Option<PathBuf>,
+    /// With `--key`: a partner's public key (x-only, hex), linked with through a bridge that
+    /// coordinates hole punching; repeat for several
+    #[arg(long = "partner", value_name = "KEY", requires = "key")]
+    partners: Vec<String>,
 }
 
 /// The most bytes of a saved address book.
 const BOOK_BYTES: usize = 64 * 1024;
 
-/// TCP connections, given 10 s to open.
+/// TCP connections, given 10 s to open. Their sockets let another bind the same local address
+/// (`SO_REUSEADDR`, `SO_REUSEPORT`), so that a punch can go from a connection's port.
 struct TcpDialer;
+
+/// A TCP socket of `addr`'s family that another may bind beside.
+fn reusable_socket(addr: SocketAddr) -> Option<TcpSocket> {
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4(),
+        SocketAddr::V6(_) => TcpSocket::new_v6(),
+    }
+    .ok()?;
+    socket.set_reuseaddr(true).ok()?;
+    socket.set_reuseport(true).ok()?;
+    Some(socket)
+}
 
 impl Dialer for TcpDialer {
     type Io<'a> = FromTokio<TcpStream>;
 
     async fn connect(&mut self, addr: SocketAddr) -> Option<Self::Io<'_>> {
-        let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
+        let socket = reusable_socket(addr)?;
+        let stream = tokio::time::timeout(Duration::from_secs(10), socket.connect(addr))
             .await
             .ok()?
             .ok()?;
@@ -111,6 +135,37 @@ impl Dialer for TcpDialer {
     fn random(&mut self) -> [u8; 64] {
         random()
     }
+
+    fn local_addr<'a>(io: &Self::Io<'a>) -> Option<SocketAddr>
+    where
+        Self: 'a,
+    {
+        io.inner().local_addr().ok()
+    }
+
+    async fn connect_from(&mut self, local: SocketAddr, addr: SocketAddr) -> Option<Self::Io<'_>> {
+        let socket = reusable_socket(addr)?;
+        socket.bind(local).ok()?;
+        let stream = socket.connect(addr).await.ok()?;
+        let _ = stream.set_nodelay(true);
+        Some(FromTokio::new(stream))
+    }
+}
+
+/// The node's key from `path`, a secret key in hex, created from the system's randomness if the
+/// file does not exist.
+fn load_key(path: &Path) -> Result<Identity, String> {
+    let secret = match std::fs::read_to_string(path) {
+        Ok(text) => <[u8; 32]>::from_hex(text.trim()).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut secret = [0; 32];
+            secret.copy_from_slice(&random()[..32]);
+            std::fs::write(path, format!("{}\n", secret.as_hex())).map_err(|e| e.to_string())?;
+            secret
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    Identity::from_secret(&secret).ok_or_else(|| "not a secret key".into())
 }
 
 /// 64 random bytes from the system.
@@ -136,6 +191,14 @@ impl Clock for TokioClock {
 
     async fn sleep(&self, seconds: u64) {
         tokio::time::sleep(Duration::from_secs(seconds)).await;
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.0.elapsed().as_millis() as u64
+    }
+
+    async fn sleep_ms(&self, ms: u64) {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
     }
 }
 
@@ -244,13 +307,34 @@ async fn run<S: ChainStore>(args: &Args, store: S, config: Config) -> ExitCode {
         .clone()
         .unwrap_or_else(|| format!("127.0.0.1:{}", default_port(args.network)));
     let nonce = RandomState::new().build_hasher().finish();
-    let node = match Node::new(store, config, nonce) {
+    let mut node = match Node::new(store, config, nonce) {
         Ok(node) => node,
         Err(e) => {
             eprintln!("chain: {e:?}");
             return ExitCode::FAILURE;
         }
     };
+    if let Some(path) = &args.key {
+        let identity = match load_key(path) {
+            Ok(identity) => identity,
+            Err(e) => {
+                eprintln!("{}: {e}", path.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        info!("node key {}", identity.key().as_hex());
+        let mut keys = Vec::new();
+        for partner in &args.partners {
+            match <[u8; 32]>::from_hex(partner) {
+                Ok(key) => keys.push(key),
+                Err(e) => {
+                    eprintln!("--partner {partner}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        node.set_partners(Partners { identity, keys });
+    }
 
     if args.follow {
         return follow(args, &node, &peer).await;
@@ -368,9 +452,11 @@ async fn follow<S: ChainStore>(args: &Args, node: &Node<S>, peer: &str) -> ExitC
             info!("{line}");
         }
     };
+    let mut partner_dialer = TcpDialer;
     tokio::join!(
         join_all(slots),
         node.discover(&mut resolver, &clock),
+        node.run_partners(&mut partner_dialer, &clock),
         report
     );
     ExitCode::SUCCESS
