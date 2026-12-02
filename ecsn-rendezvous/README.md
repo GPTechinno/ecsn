@@ -6,7 +6,7 @@ other's slot the coordinator tells both to connect to each other at the same mom
 port it reaches the coordinator from. Same messages as castor (`punchreg`, `rendezvous`, `punch`,
 `punchfail`, service bit 26), over the v2 transport (BIP 324), as `ecsn::punch` describes them.
 It keeps nothing but the slots of the connections open, and logs the outcome each client reports
-(`punchres`).
+(`punchres`) and the log lines it sends (`punchlog`, below).
 
 ## Build
 
@@ -73,3 +73,19 @@ a firewall that drops what comes in unasked), in network namespaces without root
 (`two`), or both behind one (`same`).
 
 `punch-test` is the same client on NUCLEO-H743ZI2 and NUCLEO-F767ZI boards (`just punch-test`).
+
+## A board's log
+
+A board away from its debugger (at a friend's, with only power and a network) sends its log to the
+coordinator (`punchlog`), which prints it line by line under the target `board`, after the board's
+address and user agent:
+
+```
+INFO board: 203.0.113.7:51322 /ecsn-punch-test:NUCLEO-F767ZI/: 0.000 INFO ecsn_punch_test: /ecsn-punch-test:NUCLEO-F767ZI/, reset by power on
+INFO board: 203.0.113.7:51322 /ecsn-punch-test:NUCLEO-F767ZI/: 2.103 INFO ecsn_punch_test: address 192.168.1.42/24 by DHCP after 2 s, gateway Some(192.168.1.1), DNS [192.168.1.1]
+```
+
+The board keeps its log in a ring of 8 KiB until it reaches the coordinator, so its start arrives
+too. Its first line says what reset it (power on, the reset button, the watchdog, software), and
+after a panic the next line is the panic's message. `RUST_LOG=board=info` keeps only the boards'
+lines; `journalctl -u ecsn-rendezvous | grep board:` finds them under systemd.

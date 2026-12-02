@@ -15,6 +15,13 @@
 //! LEDs: red while connecting to the coordinator, the middle one (yellow on the H743, blue on the
 //! F767) once registered, green while linked with the partner.
 //!
+//! With nothing but power and a network (a board at a friend's, no debugger), its log goes to the
+//! coordinator, whose own log shows it under the target `board`: the log is kept in a ring of
+//! 8 KiB while the coordinator is not reached, then sent (`punchlog`). It opens with what reset
+//! the board and, after a panic, the panic's message, kept in RAM through the reset that follows
+//! (with a debugger attached the panic stops there instead). A watchdog resets a board that hangs
+//! for 20 s (not on the DISCO).
+//!
 //! `just punch-test h743` or `just punch-test f767` builds it and runs it through the board's
 //! ST-LINK; `just punch-test disco` (`disco`, the STM32H747I-DISCO) runs it on `ecsn-emu-disco`,
 //! whose router proxies its connections through the host; `ecsn-host --key FILE --show-key` makes a key pair. The other end can be
@@ -29,13 +36,16 @@ mod heap;
 mod log;
 
 use core::cell::RefCell;
+use core::fmt::Write;
 use core::mem::MaybeUninit;
 use core::net::{IpAddr, SocketAddr};
+use core::ptr::addr_of_mut;
 use core::str::FromStr;
 
 use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::Network;
-use defmt::{info, unwrap, warn, Debug2Format, Display2Format};
+use defmt::unwrap;
+use defmt_rtt as _;
 use ecsn::node::{Clock, Dialer};
 use ecsn::punch::Identity;
 use ecsn::punch_client::{Client, State};
@@ -48,10 +58,12 @@ use embassy_stm32::eth::{Ethernet, GenericPhy, PacketQueue, Sma};
 use embassy_stm32::gpio::{Level, Output, Speed};
 use embassy_stm32::peripherals::{ETH, ETH_SMA, RNG};
 use embassy_stm32::rng::Rng;
+#[cfg(not(feature = "disco"))]
+use embassy_stm32::wdg::IndependentWatchdog;
 use embassy_stm32::{bind_interrupts, eth, rng};
 use embassy_time::{Duration, Instant, Timer};
 use static_cell::StaticCell;
-use {defmt_rtt as _, panic_probe as _};
+use tracing::{info, warn};
 
 bind_interrupts!(struct Irqs {
     ETH => eth::InterruptHandler;
@@ -97,11 +109,139 @@ static mut HEAP_MEMORY: HeapMemory = HeapMemory([MaybeUninit::uninit(); HEAP_BYT
 #[cfg(feature = "disco")]
 static SHARED_DATA: MaybeUninit<embassy_stm32::SharedData> = MaybeUninit::uninit();
 
+/// The last panic's message, in RAM the reset does not clear (`.uninit`), valid when `magic` is.
+#[repr(C)]
+struct PanicRecord {
+    magic: u32,
+    len: u32,
+    text: [u8; 256],
+}
+
+const PANIC_MAGIC: u32 = 0x5041_4e43;
+
+#[link_section = ".uninit.PANIC"]
+static mut PANIC: MaybeUninit<PanicRecord> = MaybeUninit::uninit();
+
+/// Text into a fixed buffer, cut when full.
+struct Text<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl Write for Text<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let n = s.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// Keeps the message for the next boot's log, then resets the board; with a debugger attached,
+/// faults instead, so that the debugger stops there.
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    cortex_m::interrupt::disable();
+    // SAFETY: interrupts are off and nothing else runs; the record holds plain integers
+    let record = unsafe { &mut *addr_of_mut!(PANIC).cast::<PanicRecord>() };
+    let mut text = Text {
+        buf: &mut record.text,
+        len: 0,
+    };
+    let _ = write!(text, "{info}");
+    record.len = text.len as u32;
+    record.magic = PANIC_MAGIC;
+    defmt::error!("{}", defmt::Display2Format(info));
+    if cortex_m::peripheral::DCB::is_debugger_attached() {
+        cortex_m::asm::udf()
+    }
+    cortex_m::peripheral::SCB::sys_reset()
+}
+
+/// The previous run's panic message, if it panicked; forgotten once read.
+fn last_panic() -> Option<alloc::string::String> {
+    // SAFETY: before any panic of this run; the record holds plain integers, whatever the RAM
+    let record = unsafe { &mut *addr_of_mut!(PANIC).cast::<PanicRecord>() };
+    if record.magic != PANIC_MAGIC {
+        return None;
+    }
+    record.magic = 0;
+    let len = (record.len as usize).min(record.text.len());
+    Some(alloc::string::String::from_utf8_lossy(&record.text[..len]).into_owned())
+}
+
+/// What reset the chip, its flags cleared once read.
+fn reset_cause() -> &'static str {
+    #[cfg(feature = "h743")]
+    {
+        let rcc = embassy_stm32::pac::RCC;
+        let rsr = rcc.rsr().read();
+        rcc.rsr().modify(|w| w.set_rmvf(true));
+        // the reset pin's flag goes with every reset, the power-on's with brown-outs
+        if rsr.iwdg1rstf() {
+            "the watchdog"
+        } else if rsr.wwdg1rstf() {
+            "the window watchdog"
+        } else if rsr.sftrstf() {
+            "software (a panic, or a debugger)"
+        } else if rsr.porrstf() || rsr.borrstf() {
+            "power on"
+        } else if rsr.pinrstf() {
+            "the reset button"
+        } else {
+            "something unknown"
+        }
+    }
+    #[cfg(feature = "f767")]
+    {
+        let rcc = embassy_stm32::pac::RCC;
+        let csr = rcc.csr().read();
+        rcc.csr().modify(|w| w.set_rmvf(true));
+        if csr.wdgrstf() {
+            "the watchdog"
+        } else if csr.wwdgrstf() {
+            "the window watchdog"
+        } else if csr.sftrstf() {
+            "software (a panic, or a debugger)"
+        } else if csr.porrstf() || csr.borrstf() {
+            "power on"
+        } else if csr.padrstf() {
+            "the reset button"
+        } else {
+            "something unknown"
+        }
+    }
+    #[cfg(feature = "disco")]
+    {
+        "something not read on the DISCO"
+    }
+}
+
 type Device = Ethernet<'static, ETH, GenericPhy<Sma<'static, ETH_SMA>>>;
 
 #[embassy_executor::task]
 async fn net_task(mut runner: embassy_net::Runner<'static, Device>) -> ! {
     runner.run().await
+}
+
+#[cfg(feature = "h743")]
+type Watchdog = IndependentWatchdog<'static, embassy_stm32::peripherals::IWDG1>;
+#[cfg(feature = "f767")]
+type Watchdog = IndependentWatchdog<'static, embassy_stm32::peripherals::IWDG>;
+
+/// Microseconds without a pet before the watchdog resets the chip.
+#[cfg(not(feature = "disco"))]
+const WATCHDOG_US: u32 = 20_000_000;
+
+/// Pets the watchdog while the executor runs.
+#[cfg(not(feature = "disco"))]
+#[embassy_executor::task]
+async fn watchdog_task(mut dog: Watchdog) -> ! {
+    dog.unleash();
+    loop {
+        dog.pet();
+        Timer::after_secs(2).await;
+    }
 }
 
 /// The H743 at 400 MHz from the HSI, its RNG on the HSI48; the F767 at 216 MHz from the ST-LINK's
@@ -313,7 +453,7 @@ async fn coordinator(stack: Stack<'static>) -> SocketAddr {
                 return SocketAddr::new(IpAddr::V4(ip), port);
             }
             _ => {
-                warn!("{=str}: not resolved", host);
+                warn!("{host}: not resolved");
                 Timer::after_secs(5).await;
             }
         }
@@ -329,7 +469,16 @@ async fn main(spawner: Spawner) {
     // SAFETY: once, before any allocation, with memory nothing else uses
     unsafe { HEAP.init(core::ptr::addr_of_mut!(HEAP_MEMORY) as usize, HEAP_BYTES) };
     log::init();
-    info!("{=str}", USER_AGENT);
+    info!("{USER_AGENT}, reset by {}", reset_cause());
+    if let Some(message) = last_panic() {
+        warn!("the last run {message}");
+    }
+    #[cfg(feature = "h743")]
+    let dog = IndependentWatchdog::new(p.IWDG1, WATCHDOG_US);
+    #[cfg(feature = "f767")]
+    let dog = IndependentWatchdog::new(p.IWDG, WATCHDOG_US);
+    #[cfg(not(feature = "disco"))]
+    spawner.spawn(unwrap!(watchdog_task(dog)));
 
     // red, the middle one, green; the DISCO's are lit low (red, orange, green there)
     #[cfg(feature = "h743")]
@@ -358,7 +507,7 @@ async fn main(spawner: Spawner) {
             led.set_level(if i == on { lit } else { dark });
         }
         if state == State::Linked {
-            info!("heap: {=usize} bytes at most", HEAP.peak());
+            info!("heap: {} bytes at most", HEAP.peak());
         }
     };
 
@@ -400,16 +549,30 @@ async fn main(spawner: Spawner) {
         u64::from_le_bytes(seed),
     );
     spawner.spawn(unwrap!(net_task(runner)));
-    while embassy_time::with_timeout(Duration::from_secs(5), stack.wait_link_up())
+    // said once, not every time, so as not to fill the ring
+    if embassy_time::with_timeout(Duration::from_secs(5), stack.wait_link_up())
         .await
         .is_err()
     {
-        warn!("no Ethernet link");
+        warn!("no Ethernet link yet");
+        stack.wait_link_up().await;
     }
-    info!("Ethernet link up");
-    stack.wait_config_up().await;
+    info!("Ethernet link up after {} s", Instant::now().as_secs());
+    if embassy_time::with_timeout(Duration::from_secs(10), stack.wait_config_up())
+        .await
+        .is_err()
+    {
+        warn!("no DHCP lease yet");
+        stack.wait_config_up().await;
+    }
     if let Some(config) = stack.config_v4() {
-        info!("address {}", Debug2Format(&config.address));
+        info!(
+            "address {} by DHCP after {} s, gateway {:?}, DNS {:?}",
+            config.address,
+            Instant::now().as_secs(),
+            config.gateway,
+            config.dns_servers
+        );
     }
 
     let secret = unwrap!(
@@ -427,13 +590,9 @@ async fn main(spawner: Spawner) {
         Some("regtest") => Network::Regtest,
         _ => Network::Bitcoin,
     };
-    info!(
-        "key {}, partner {=str}",
-        Display2Format(&identity.key().as_hex()),
-        PARTNER
-    );
+    info!("key {}, partner {PARTNER}", identity.key().as_hex());
     let coordinator = coordinator(stack).await;
-    info!("coordinator {}", Debug2Format(&coordinator));
+    info!("coordinator {coordinator}");
 
     static BUFFERS: StaticCell<[[[u8; BUFFER]; 4]; 2]> = StaticCell::new();
     let [to_coordinator, to_partner] = BUFFERS.init([[[0; BUFFER]; 4]; 2]);
@@ -453,6 +612,7 @@ async fn main(spawner: Spawner) {
         identity: &identity,
         partner,
         user_agent: USER_AGENT,
+        logs: Some(&log::Remote),
     };
     client
         .run(&mut to_coordinator, &mut to_partner, &BoardClock, &show)

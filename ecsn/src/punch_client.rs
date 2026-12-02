@@ -2,8 +2,10 @@
 //! toward its partner, asks for the partner's slot when its key sorts first, punches when the
 //! coordinator says so, proves its key on the punched link, then keeps the link with pings. It
 //! reports each punch's outcome to the coordinator (`punchres`: the partner's key, then 1 if
-//! linked, 0 if not; castor ignores it). Over the node's [`Dialer`] and [`Clock`], so the same
-//! code runs on boards and hosts, to try hole punching behind real NATs.
+//! linked, 0 if not; castor ignores it), and, given [`Logs`], sends it its own log lines
+//! (`punchlog`: UTF-8 text, whole lines ending in `\n`), so that a board with nothing but power
+//! and a network can be followed from the coordinator. Over the node's [`Dialer`] and [`Clock`],
+//! so the same code runs on boards and hosts, to try hole punching behind real NATs.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -23,6 +25,16 @@ use crate::punch::{
 
 /// A punch's outcome, from a client to its coordinator.
 pub const PUNCHRES: [u8; 12] = command("punchres");
+/// A client's log lines, to its coordinator.
+pub const PUNCHLOG: [u8; 12] = command("punchlog");
+/// The most bytes of one `punchlog`.
+pub const MAX_LOG: usize = 2000;
+
+/// Where a client's log lines wait to go to the coordinator.
+pub trait Logs {
+    /// Moves whole lines waiting, `\n` included, into `out` while it stays within `max` bytes.
+    fn drain(&self, out: &mut Vec<u8>, max: usize);
+}
 
 /// Seconds between two requests for the partner, while not linked.
 const ASK_EVERY: u64 = 25;
@@ -103,6 +115,8 @@ pub struct Client<'a> {
     pub identity: &'a Identity,
     pub partner: Key,
     pub user_agent: &'a str,
+    /// The lines to send the coordinator, if any.
+    pub logs: Option<&'a dyn Logs>,
 }
 
 impl Client<'_> {
@@ -158,6 +172,10 @@ impl Client<'_> {
         if version.services & NODE_RENDEZVOUS == 0 {
             return "it coordinates no hole punching";
         }
+        // what was logged while not connected, the start of a board's log included
+        if self.send_logs(conn).await.is_err() {
+            return "the connection broke";
+        }
         let magic = self.network.magic().to_bytes();
         let (Some(slot), Some(partner_slot)) = (
             self.identity.slot_toward(&self.partner, magic),
@@ -189,6 +207,9 @@ impl Client<'_> {
         let requester = self.identity.requests(&self.partner);
         let mut asked: Option<(u64, u64)> = None;
         loop {
+            if self.send_logs(conn).await.is_err() {
+                return "the connection broke";
+            }
             if requester && asked.is_none_or(|(_, at)| clock.now() - at >= ASK_EVERY) {
                 let request = Rendezvous {
                     nonce: nonce(&puncher.random()),
@@ -237,6 +258,26 @@ impl Client<'_> {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Sends the coordinator the lines waiting in [`Client::logs`].
+    async fn send_logs<T: Read + Write>(&self, conn: &mut Connection<T>) -> Result<(), ()> {
+        let Some(logs) = self.logs else {
+            return Ok(());
+        };
+        loop {
+            let mut payload = Vec::new();
+            logs.drain(&mut payload, MAX_LOG);
+            if payload.is_empty() {
+                return Ok(());
+            }
+            conn.send(&Message::Other {
+                command: PUNCHLOG,
+                payload,
+            })
+            .await
+            .map_err(|_| ())?;
         }
     }
 
@@ -327,8 +368,12 @@ impl Client<'_> {
                 state(State::Linked);
                 self.report(coordinator, true).await;
                 let mut pings = 0u64;
+                let mut pinged = clock.now();
                 loop {
-                    match select(conn.recv(), clock.sleep(PING_EVERY)).await {
+                    // the coordinator still hears the log while linked; its connection breaking
+                    // shows once the link ends
+                    let _ = self.send_logs(coordinator).await;
+                    match select(conn.recv(), clock.sleep(1)).await {
                         Either::First(Ok(Message::Ping(nonce))) => {
                             if conn.send(&Message::Pong(nonce)).await.is_err() {
                                 return "the link broke";
@@ -336,12 +381,14 @@ impl Client<'_> {
                         }
                         Either::First(Ok(_)) => {}
                         Either::First(Err(_)) => return "the link broke",
-                        Either::Second(()) => {
+                        Either::Second(()) if clock.now() - pinged >= PING_EVERY => {
                             pings += 1;
+                            pinged = clock.now();
                             if conn.send(&Message::Ping(pings)).await.is_err() {
                                 return "the link broke";
                             }
                         }
+                        Either::Second(()) => {}
                     }
                 }
             }
