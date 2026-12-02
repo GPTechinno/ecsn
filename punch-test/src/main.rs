@@ -25,7 +25,9 @@
 //! `just punch-test h743` or `just punch-test f767` builds it and runs it through the board's
 //! ST-LINK; `just punch-test disco` (`disco`, the STM32H747I-DISCO) runs it on `ecsn-emu-disco`,
 //! whose router proxies its connections through the host; `ecsn-host --key FILE --show-key` makes a key pair. The other end can be
-//! `ecsn-host --coordinator` on a computer instead of a second board.
+//! `ecsn-host --coordinator` on a computer instead of a second board. For a test away from here,
+//! `just punch-pair host:port` builds both boards against the coordinator with a key each (kept in
+//! `keys/`), and `just punch-flash h743` or `just punch-flash f767` writes each into its board.
 
 #![no_std]
 #![no_main]

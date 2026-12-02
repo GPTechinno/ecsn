@@ -72,7 +72,9 @@ shows as a handshake that never ends.
 a firewall that drops what comes in unasked), in network namespaces without root: a NAT each
 (`two`), or both behind one (`same`).
 
-`punch-test` is the same client on NUCLEO-H743ZI2 and NUCLEO-F767ZI boards (`just punch-test`).
+`punch-test` is the same client on NUCLEO-H743ZI2 and NUCLEO-F767ZI boards (`just punch-test`);
+`just punch-pair <server>:8335` builds the two of a test behind other people's NATs, a key each,
+and `just punch-flash h743` and `just punch-flash f767` write them.
 
 ## A board's log
 
