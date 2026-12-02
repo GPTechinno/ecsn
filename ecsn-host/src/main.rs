@@ -563,6 +563,8 @@ async fn punch_client(args: &Args, coordinator: &str) -> ExitCode {
         identity: &identity,
         partner,
         user_agent: concat!("/ecsn-host:", env!("CARGO_PKG_VERSION"), "/"),
+        // its log is on its own terminal
+        logs: None,
     };
     let mut dialer = TcpDialer { from: args.bind };
     let clock = TokioClock(Instant::now());

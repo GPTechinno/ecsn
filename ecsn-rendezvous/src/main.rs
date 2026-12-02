@@ -7,7 +7,10 @@
 //! - `rendezvous` asks for a slot: both connections get `punch`, each with the other's address and
 //!   port as seen here, and their own addresses too when both are behind the same public
 //!   address; or the requester gets `punchfail`;
-//! - `punchres`, a client's report of a punch's outcome (`ecsn::punch_client`), is logged.
+//! - `punchres`, a client's report of a punch's outcome (`ecsn::punch_client`), is logged;
+//! - `punchlog`, a client's own log lines, is logged line by line under the target `board`,
+//!   each after the client's address and user agent (a board with no debugger shows its log
+//!   here).
 //!
 //! Limits as castor's: `rendezvous` in a bucket of 3 a connection, one more every 20 s; one punch
 //! a slot every 10 s. It keeps nothing but the slots of the connections open.
@@ -29,7 +32,7 @@ use ecsn::punch::{
     FailReason, Punch, PunchFail, PunchReg, PunchRole, Rendezvous, Slot, MAX_SLOTS,
     NODE_RENDEZVOUS, PUNCHREG, RENDEZVOUS,
 };
-use ecsn::punch_client::{handshake, PUNCHRES};
+use ecsn::punch_client::{handshake, MAX_LOG, PUNCHLOG, PUNCHRES};
 use embedded_io_adapters::tokio_1::FromTokio;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -213,6 +216,14 @@ async fn serve(stream: TcpStream, addr: SocketAddr, hub: Rc<RefCell<Hub>>, netwo
                     "not linked"
                 };
                 info!("{addr}: {outcome} with partner {}", payload[..4].as_hex());
+                None
+            }
+            Message::Other { command, payload } if command == PUNCHLOG => {
+                let text = String::from_utf8_lossy(&payload[..payload.len().min(MAX_LOG)]);
+                for line in text.lines().filter(|line| !line.is_empty()) {
+                    let line: String = line.chars().filter(|c| !c.is_control()).collect();
+                    info!(target: "board", "{addr} {}: {line}", version.user_agent);
+                }
                 None
             }
             _ => None,
