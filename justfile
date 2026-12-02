@@ -14,6 +14,7 @@
 #   just flash signet                    on a board, through its ST-LINK (probe-rs)
 #   just rendezvous                      the hole-punching coordinator for a server
 #   just punch-test f767                 the hole-punching test on a NUCLEO board
+#   just punch-pair 203.0.113.5:8335     both NUCLEO boards for a test away, then just punch-flash h743
 #   just punch-netns same                hole punching through Linux NATs in namespaces
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
@@ -83,6 +84,39 @@ punch-test board="h743":
     else
         devenv shell -- probe-rs run --chip "$chip" punch-test/$elf
     fi
+
+# The two boards of a hole-punching test away from here, each behind its own NAT, against the
+# coordinator `coordinator` (host:port, an address since no one reads a board's DNS failures): a
+# key each in punch-test/keys (made once, kept out of git), the NUCLEO-H743ZI2 built with its own
+# and the NUCLEO-F767ZI's public key, the F767 the reverse. `just punch-flash` then writes each.
+punch-pair coordinator:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p punch-test/keys
+    devenv shell -- bash -euo pipefail -c '
+        cargo build -q -p ecsn-host
+        h743=$(target/debug/ecsn-host --key punch-test/keys/h743.key --show-key)
+        f767=$(target/debug/ecsn-host --key punch-test/keys/f767.key --show-key)
+        for board in h743 f767; do
+            if [ $board = h743 ]; then partner=$f767; else partner=$h743; fi
+            (cd punch-test && PUNCH_COORDINATOR={{ coordinator }} PUNCH_PARTNER=$partner \
+                PUNCH_SECRET=$(cat keys/$board.key) \
+                cargo build --release --no-default-features --features $board --target-dir target/$board)
+        done
+        echo "h743 $h743, f767 $f767, coordinator {{ coordinator }}"'
+
+# Writes the firmware `just punch-pair` built for `board` (h743 or f767) into it and starts it,
+# without staying attached: the board runs as it will at a friend's, its log on the coordinator.
+punch-flash board:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{ board }}" in
+        h743) chip=STM32H743ZITx ;;
+        f767) chip=STM32F767ZITx ;;
+        *) echo "unknown board {{ board }}: h743 or f767" >&2; exit 1 ;;
+    esac
+    elf=punch-test/target/{{ board }}/thumbv7em-none-eabihf/release/ecsn-punch-test
+    devenv shell -- bash -c "probe-rs download --chip $chip $elf && probe-rs reset --chip $chip"
 
 # Hole punching between two `ecsn-host` behind real Linux NATs in network namespaces, without root:
 # `mode` two (a NAT each) or same (one NAT), for `seconds`.
