@@ -346,7 +346,11 @@ pub fn dashboard(ui: Ui<'_>, d: &Dashboard) {
         {
             let mut left = body
                 .child()
-                .item(flex::item().width(Sizing::fixed(LEFT)))
+                .item(
+                    flex::item()
+                        .width(Sizing::fixed(LEFT))
+                        .height(Sizing::grow()),
+                )
                 .layout(flex::column().gap(12.0).align(Align::Stretch));
             panel(&mut left, flex::item(), |p| validated(p, d));
             panel(&mut left, flex::item().grow(), |p| tip(p, d));

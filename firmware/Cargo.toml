@@ -33,13 +33,11 @@ embassy-net = { version = "0.9.1", features = ["defmt", "tcp", "udp", "dns", "dh
 embassy-futures = "0.1"
 # up to 16 addresses from a DNS answer (a DNS seed gives 20 to 40), one by default
 smoltcp = { version = "0.13", default-features = false, features = ["dns-max-result-count-16"] }
-# the display's user interface: BLIT built without std, from upstream (not on crates.io: `blit`
-# there is another crate)
-blit = { git = "https://github.com/nicoburniske/blit", rev = "9013914897d3882cecd7053db5fdbdc341f1da83" }
-blit-gui = { git = "https://github.com/nicoburniske/blit", rev = "9013914897d3882cecd7053db5fdbdc341f1da83" }
-blit-cpu = { git = "https://github.com/nicoburniske/blit", rev = "9013914897d3882cecd7053db5fdbdc341f1da83", default-features = false }
-blit-text = { git = "https://github.com/nicoburniske/blit", rev = "9013914897d3882cecd7053db5fdbdc341f1da83" }
-blit-widget = { git = "https://github.com/nicoburniske/blit", rev = "9013914897d3882cecd7053db5fdbdc341f1da83", default-features = false }
+# the display's user interface: BLIT built without std (`blit-ui` is the crate `blit`)
+blit-ui = "0.1"
+blit-gui = "0.1"
+blit-cpu = { version = "0.1", default-features = false }
+blit-widget = { version = "0.1", default-features = false }
 embedded-io-async = "0.7"
 stm32-fmc = "0.4.0"
 # the heap's allocator, with its list of blocks (`unstable`) for its largest free block

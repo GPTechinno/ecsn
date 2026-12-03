@@ -2,23 +2,19 @@
 //! RGB565, and redraws only the tiles that changed since that buffer last held a frame; the
 //! buffers are then swapped at a vertical blanking.
 
-use alloc::string::String;
-use alloc::vec;
+use alloc::boxed::Box;
 use core::time::Duration;
 
 use blit::input::Input;
-use blit::{FrameInfo, Kernel, Size, Widget};
+use blit::{FrameInfo, Size, Tree, Widget};
 use blit_cpu::{Pixel, PixelBuffer, PremultipliedRgbaColor, Renderer, RendererConfig};
-use blit_gui::text::system::{FontStack, TextConfig, TextSystem};
 use blit_gui::text::FontId;
-use blit_text::Family;
 use embassy_time::Instant;
 
 use crate::display::{Display, HEIGHT, WIDTH};
 use crate::text;
 
-/// The font stacks of the text engine: `FontId(0)` sans, `FontId(1)` mono.
-pub const SANS: FontId = FontId(0);
+/// The text system's mono font; `FontId(0)`, the default, is the sans one.
 pub const MONO: FontId = FontId(1);
 
 /// A pixel of the frame buffers: RGB565, as the LTDC reads them.
@@ -93,37 +89,20 @@ pub type Ui<'a> = blit::Ui<'a, Context>;
 pub struct Screen {
     display: Display,
     renderer: Context,
-    kernel: Kernel<Context>,
+    tree: Tree<Context>,
     /// Frames drawn: the first two land in buffers no frame was drawn in.
     frames: u32,
 }
 
 impl Screen {
     pub fn new(mut display: Display) -> Self {
-        let fonts = vec![
-            FontStack {
-                id: SANS,
-                families: vec![Family::named(String::from("sans"))],
-            },
-            FontStack {
-                id: MONO,
-                families: vec![Family::named(String::from("mono"))],
-            },
-        ];
-        let config = TextConfig {
-            fonts,
-            text_cache_capacity: 64 * 1024,
-            layout_cache_capacity: 64 * 1024,
-        };
-        let text = TextSystem::new(config, text::Engine)
-            .unwrap_or_else(|_| defmt::panic!("display: the text engine refused its fonts"));
         let frame = Frame {
             buffers: display.buffers(),
             back: 1,
         };
         let renderer = Renderer::new(
             frame,
-            text,
+            Box::new(text::Engine::default()),
             RendererConfig {
                 damage_tile_size: 32,
                 glyph_cache_capacity: 256 * 1024,
@@ -132,7 +111,7 @@ impl Screen {
         Self {
             display,
             renderer,
-            kernel: Kernel::default(),
+            tree: Tree::default(),
             frames: 0,
         }
     }
@@ -143,10 +122,14 @@ impl Screen {
         self.renderer.reset_frame();
         let time = Duration::from_micros(Instant::now().as_micros());
         let info = FrameInfo::new(Size::new(WIDTH as f32, HEIGHT as f32));
-        self.kernel
+        self.tree
             .build(&mut self.renderer, info, time, Input::None, widget);
-        self.kernel.layout(&mut self.renderer);
-        self.kernel.paint(&mut self.renderer);
+        self.tree.layout(&mut self.renderer);
+        self.tree.paint(
+            &mut self.renderer,
+            |renderer, area, radius| renderer.push_clip(area, radius),
+            |renderer| renderer.pop_clip(),
+        );
         // a buffer holds the frame before last, once both have one
         let age = if self.frames >= 2 { 2 } else { 0 };
         self.renderer.render(age);

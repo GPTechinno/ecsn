@@ -1,17 +1,23 @@
-//! BLIT's text engine on the board: glyphs rendered at build time (see `build.rs`), DejaVu Sans
+//! BLIT's text system on the board: glyphs rendered at build time (see `build.rs`), DejaVu Sans
 //! regular and bold and DejaVu Sans Mono at a few pixel sizes. A text takes the face of its
-//! style nearest in size; it is laid out by the glyphs' advances, without kerning, one line per
-//! `\n`, clipped (no wrapping or ellipsis). Characters outside the face's set show as `?`.
+//! style nearest in size (`FontId(1)` the mono one, the bold from weight 600); it is laid out by
+//! the glyphs' advances, without kerning, one line per `\n`, clipped (no wrapping or ellipsis),
+//! and placed in its area as its alignment says. Characters outside the face's set show as `?`.
+//!
+//! A text's run is named by a hash of its text, faces and line height, so that the renderer,
+//! comparing a frame with the one before, sees the same run for the same text. A run lives
+//! through the frame after the one that last registered it.
 
-use alloc::boxed::Box;
+use alloc::borrow::Cow;
+use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use blit::{LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint};
-use blit_text::{
-    Caret, Family, FontError, FontStackId, Glyph as LaidGlyph, GlyphImage, GlyphMetrics,
-    GlyphPixels, GlyphRequest, LayoutLine, LayoutRequest, LayoutRun, PreparedGlyph, Text,
-    TextLayout, TextLayoutEngine,
+use blit::{Fit, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, Scratch, ScratchBuffer};
+use blit_gui::text::{
+    GlyphFormat, GlyphImage, GlyphKey, GlyphMetrics, HorizontalAlign, LineHeight, PositionedGlyph,
+    Span, TextOptions, TextRequest, TextRun, TextStyle, TextSystem, VerticalAlign,
 };
 
 /// A face at one pixel size: its glyphs are `GLYPHS[glyphs]`, sorted by character.
@@ -40,27 +46,38 @@ pub struct Glyph {
 include!(concat!(env!("OUT_DIR"), "/glyphs.rs"));
 static COVERAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/coverage.bin"));
 
-/// The font stacks: named `"sans"` (regular, bold from weight 600) or `"mono"`.
-const SANS: u64 = 0;
-const MONO: u64 = 1;
+/// The font of the mono stack (`FontId(1)`); any other is the sans one.
+const MONO: u16 = 1;
 
 /// Glyphs drawn in place of characters a face lacks.
 const MISSING: u32 = '?' as u32;
 
-/// A shaped text: the byte range and face of each span, in order.
-pub struct Shape {
-    spans: Vec<Range<usize>>,
-    faces: Vec<usize>,
+/// A registered text: the face of each of its spans, its line height and the ascent of its
+/// largest face.
+struct Run {
+    id: u64,
+    text: String,
+    spans: Vec<(Range<usize>, usize)>,
+    line_height: f32,
+    ascent: f32,
 }
 
-/// A glyph to rasterize: its face and character.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GlyphKey {
-    face: u16,
+/// A glyph laid out: its face, character, pen position on its baseline, span and line.
+struct Laid {
+    face: usize,
     ch: u32,
+    x: f32,
+    y: f32,
+    span: u32,
+    line: usize,
 }
 
-pub struct Engine;
+/// The board's text system: the runs of this frame and of the one before.
+#[derive(Default)]
+pub struct Engine {
+    runs: Vec<Run>,
+    previous: Vec<Run>,
+}
 
 impl Face {
     fn glyph(&self, ch: u32) -> Option<&'static Glyph> {
@@ -98,6 +115,18 @@ fn face(style: u8, size: f32) -> usize {
     best
 }
 
+/// The face of a font, weight and size.
+fn face_of(font: u16, weight: u16, size: f32) -> usize {
+    let style = if font == MONO {
+        2
+    } else if weight >= 600 {
+        1
+    } else {
+        0
+    };
+    face(style, size)
+}
+
 /// `value` to the nearest integer, halves away from zero.
 fn round(value: f32) -> i32 {
     let truncated = value as i32;
@@ -111,137 +140,251 @@ fn round(value: f32) -> i32 {
     }
 }
 
-impl TextLayoutEngine for Engine {
-    type Shape = Shape;
-    type GlyphKey = GlyphKey;
+/// 64-bit FNV-1a.
+struct Fnv(u64);
 
-    fn register_stack(&mut self, families: &[Family]) -> Result<FontStackId, FontError> {
-        match families.first() {
-            Some(Family::Named(name)) if name == "sans" => Ok(FontStackId(SANS)),
-            Some(Family::Named(name)) if name == "mono" => Ok(FontStackId(MONO)),
-            _ => Err(FontError::NotFound),
+impl Fnv {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
+}
 
-    fn shape(&mut self, text: Text<'_>) -> (Shape, usize) {
-        let spans: Vec<Range<usize>> = text.segments().map(|(_, range, _)| range).collect();
-        let faces: Vec<usize> = text
-            .segments()
-            .map(|(_, _, style)| {
-                let face_style = match (style.font.0, style.weight) {
-                    (MONO, _) => 2,
-                    (_, weight) if weight >= 600 => 1,
-                    _ => 0,
-                };
-                face(face_style, style.size)
-            })
-            .collect();
-        let weight = faces.len() * core::mem::size_of::<(Range<usize>, usize)>();
-        (Shape { spans, faces }, weight)
+fn align_x(align: HorizontalAlign, width: f32, line: f32) -> f32 {
+    match align {
+        HorizontalAlign::Left => 0.0,
+        HorizontalAlign::Center => (width - line) * 0.5,
+        HorizontalAlign::Right => width - line,
     }
+}
 
-    fn layout(&mut self, shape: &mut Shape, text: &str, request: LayoutRequest) -> TextLayout {
-        // one line height and baseline for the text: those of its largest face
-        let (ascent, line_height) = shape.faces.iter().fold((0.0f32, 0.0f32), |(a, h), &f| {
-            let face = &FACES[f];
-            (a.max(face.ascent), h.max(face.line_height))
-        });
-        let max_lines = request.max_lines.map_or(usize::MAX, usize::from);
+fn align_y(align: VerticalAlign, height: f32, content: f32) -> f32 {
+    match align {
+        VerticalAlign::Top => 0.0,
+        VerticalAlign::Center => (height - content) * 0.5,
+        VerticalAlign::Bottom => height - content,
+    }
+}
+
+impl Run {
+    /// Its glyphs and the width of each of its lines, up to `max_lines`.
+    fn lay_out(&self, max_lines: Option<u16>) -> (Vec<Laid>, Vec<f32>) {
+        let max_lines = max_lines.map_or(usize::MAX, usize::from).max(1);
         let mut glyphs = Vec::new();
-        let mut runs = Vec::new();
-        let mut lines: Vec<LayoutLine> = Vec::new();
+        let mut widths = Vec::new();
         let mut x = 0.0f32;
-        let mut line_start = 0usize;
-        let mut width = 0.0f32;
-        let finish_line = |lines: &mut Vec<LayoutLine>, x: f32, end: usize, start: &mut usize| {
-            let y = lines.len() as f32 * line_height;
-            lines.push(LayoutLine {
-                bounds: LogicalRect::new(0.0, y, x, line_height),
-                text: *start as u32..end as u32,
-            });
-            *start = end + 1;
-        };
-        'text: for (span, range) in shape.spans.iter().cloned().enumerate() {
-            let face = &FACES[shape.faces[span]];
-            let mut run_start = glyphs.len() as u32;
-            for (offset, ch) in text[range.clone()].char_indices() {
+        'text: for (span, (range, face)) in self.spans.iter().enumerate() {
+            let face_data = &FACES[*face];
+            for ch in self.text[range.clone()].chars() {
                 if ch == '\n' {
-                    if glyphs.len() as u32 > run_start {
-                        runs.push(LayoutRun {
-                            font: span,
-                            glyphs: run_start..glyphs.len() as u32,
-                            span,
-                            line: lines.len() as u32,
-                        });
-                    }
-                    width = width.max(x);
-                    finish_line(&mut lines, x, range.start + offset, &mut line_start);
+                    widths.push(x);
                     x = 0.0;
-                    run_start = glyphs.len() as u32;
-                    if lines.len() >= max_lines {
+                    if widths.len() >= max_lines {
                         break 'text;
                     }
                     continue;
                 }
-                let Some(glyph) = face.glyph_or_missing(ch as u32) else {
+                let Some(glyph) = face_data.glyph_or_missing(ch as u32) else {
                     continue;
                 };
-                let baseline = lines.len() as f32 * line_height + ascent;
-                glyphs.push(LaidGlyph {
-                    id: glyph.ch as u16,
-                    position: LogicalPoint::new(x, baseline),
+                let line = widths.len();
+                glyphs.push(Laid {
+                    face: *face,
+                    ch: glyph.ch,
+                    x,
+                    y: line as f32 * self.line_height + self.ascent,
+                    span: span as u32,
+                    line,
                 });
                 x += glyph.advance;
             }
-            if glyphs.len() as u32 > run_start {
-                runs.push(LayoutRun {
-                    font: span,
-                    glyphs: run_start..glyphs.len() as u32,
-                    span,
-                    line: lines.len() as u32,
-                });
+        }
+        if widths.len() < max_lines {
+            widths.push(x);
+        }
+        (glyphs, widths)
+    }
+}
+
+impl Engine {
+    fn run(&self, text: TextRun) -> Option<&Run> {
+        self.runs
+            .iter()
+            .chain(&self.previous)
+            .find(|run| run.id == text.0)
+    }
+}
+
+impl TextSystem for Engine {
+    fn rich_text(&mut self, text: &str, spans: &[Span<'_>], style: TextStyle) -> TextRun {
+        if !(style.size.is_finite() && style.size > 0.0) {
+            return TextRun::default();
+        }
+        // spans covering the text in order, or the style over all of it
+        let valid = !spans.is_empty()
+            && spans.iter().try_fold(0usize, |end, span| {
+                (span.range.start == end
+                    && span.range.end >= end
+                    && text.is_char_boundary(span.range.end))
+                .then_some(span.range.end)
+            }) == Some(text.len());
+        let faces: Vec<(Range<usize>, usize)> = if valid {
+            spans
+                .iter()
+                .map(|span| {
+                    let s = &span.style;
+                    let face = face_of(
+                        s.font.unwrap_or(style.font).0,
+                        s.weight.unwrap_or(style.weight),
+                        s.size.unwrap_or(style.size),
+                    );
+                    (span.range.clone(), face)
+                })
+                .collect()
+        } else {
+            vec![(
+                0..text.len(),
+                face_of(style.font.0, style.weight, style.size),
+            )]
+        };
+        let (ascent, natural) = faces.iter().fold((0.0f32, 0.0f32), |(a, h), (_, f)| {
+            (a.max(FACES[*f].ascent), h.max(FACES[*f].line_height))
+        });
+        let line_height = match style.line_height {
+            LineHeight::Metrics(m) => natural * m,
+            LineHeight::Absolute(px) => px,
+        };
+        let mut hash = Fnv::new();
+        hash.write(text.as_bytes());
+        for (range, face) in &faces {
+            hash.write(&(range.start as u32).to_le_bytes());
+            hash.write(&(range.end as u32).to_le_bytes());
+            hash.write(&(*face as u32).to_le_bytes());
+        }
+        hash.write(&line_height.to_bits().to_le_bytes());
+        // never 0, the run of no text
+        let id = hash.0 | 1;
+        if !self.runs.iter().any(|run| run.id == id) {
+            match self.previous.iter().position(|run| run.id == id) {
+                Some(i) => {
+                    let run = self.previous.swap_remove(i);
+                    self.runs.push(run);
+                }
+                None => self.runs.push(Run {
+                    id,
+                    text: String::from(text),
+                    spans: faces,
+                    line_height,
+                    ascent,
+                }),
             }
         }
-        if lines.len() < max_lines {
-            width = width.max(x);
-            finish_line(&mut lines, x, text.len(), &mut line_start);
-        }
-        TextLayout {
-            size: LogicalSize::new(width, lines.len() as f32 * line_height),
-            glyphs: glyphs.into_boxed_slice(),
-            runs: runs.into_boxed_slice(),
-            lines: lines.into_boxed_slice(),
-        }
+        TextRun(id)
     }
 
-    fn prepare_glyph(&mut self, shape: &Shape, request: GlyphRequest) -> PreparedGlyph<GlyphKey> {
-        PreparedGlyph {
-            key: GlyphKey {
-                face: shape.faces[request.font] as u16,
-                ch: u32::from(request.glyph),
-            },
-            origin: PhysicalPoint::new(round(request.origin.x), round(request.origin.y)),
-        }
+    fn measure(
+        &mut self,
+        text: TextRun,
+        _max_width: Option<f32>,
+        options: TextOptions,
+    ) -> Fit<LogicalSize> {
+        let Some(run) = self.run(text) else {
+            return Fit::exact(LogicalSize::default());
+        };
+        let (_, widths) = run.lay_out(options.max_lines);
+        let width = widths.iter().fold(0.0f32, |w, &line| w.max(line));
+        Fit::exact(LogicalSize::new(
+            width,
+            widths.len() as f32 * run.line_height,
+        ))
     }
 
-    fn rasterize_glyph(&mut self, key: &GlyphKey) -> Result<GlyphImage, FontError> {
-        let face = FACES
-            .get(usize::from(key.face))
-            .ok_or(FontError::InvalidData)?;
-        let glyph = face.glyph(key.ch).ok_or(FontError::NotFound)?;
-        let bytes = &COVERAGE[glyph.offset..glyph.offset + glyph.width * glyph.height];
-        Ok(GlyphImage {
+    fn offset_at_position(&mut self, _: LogicalRect, _: &TextRequest, _: LogicalPoint) -> usize {
+        0
+    }
+
+    fn caret_rect(&mut self, area: LogicalRect, _: &TextRequest, _: usize, _: bool) -> LogicalRect {
+        LogicalRect::new(area.x, area.y, 0.0, 0.0)
+    }
+
+    fn range_rects<'a>(
+        &mut self,
+        _: LogicalRect,
+        _: &TextRequest,
+        _: Range<usize>,
+        scratch: &'a ScratchBuffer,
+    ) -> Scratch<'a, LogicalRect> {
+        scratch.alloc(0)
+    }
+
+    fn resolve<'a>(
+        &mut self,
+        area: LogicalRect,
+        request: &TextRequest,
+        scale: f32,
+        scratch: &'a ScratchBuffer,
+    ) -> Scratch<'a, PositionedGlyph> {
+        let Some(run) = self.run(request.text) else {
+            return scratch.alloc(0);
+        };
+        let options = request.options;
+        let (glyphs, widths) = run.lay_out(options.max_lines);
+        let height = widths.len() as f32 * run.line_height;
+        let origin_y = area.y - request.offset.y
+            + align_y(options.vertical_align, area.height.max(0.0), height);
+        let mut positioned = scratch.alloc(glyphs.len());
+        for glyph in &glyphs {
+            let origin_x = area.x - request.offset.x
+                + align_x(
+                    options.horizontal_align,
+                    area.width.max(0.0),
+                    widths[glyph.line],
+                );
+            positioned.push(PositionedGlyph {
+                key: GlyphKey {
+                    font: glyph.face as u64,
+                    size: u32::from(FACES[glyph.face].size),
+                    glyph: glyph.ch,
+                    phase: 0,
+                },
+                origin: PhysicalPoint::new(
+                    round((origin_x + glyph.x) * scale),
+                    round((origin_y + glyph.y) * scale),
+                ),
+                span: glyph.span,
+            });
+        }
+        positioned
+    }
+
+    fn rasterize(&mut self, key: GlyphKey) -> GlyphImage {
+        let Some(glyph) = FACES
+            .get(key.font as usize)
+            .and_then(|face| face.glyph(key.glyph))
+        else {
+            return GlyphImage::default();
+        };
+        GlyphImage {
             metrics: GlyphMetrics {
                 width: glyph.width as u16,
                 height: glyph.height as u16,
                 left: glyph.left as i16,
                 top: glyph.top as i16,
             },
-            pixels: GlyphPixels::Alpha8(Box::from(bytes)),
-        })
+            format: GlyphFormat::Alpha8,
+            pixels: Cow::Borrowed(
+                &COVERAGE[glyph.offset..glyph.offset + glyph.width * glyph.height],
+            ),
+        }
     }
 
-    fn carets(&mut self, _: &mut Shape, _: &str, _: LayoutRequest, _: usize) -> Box<[Caret]> {
-        Box::default()
+    fn finish_frame(&mut self) {
+        self.previous = core::mem::take(&mut self.runs);
     }
 }

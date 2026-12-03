@@ -228,18 +228,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "blit"
-version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=9013914897d3882cecd7053db5fdbdc341f1da83#9013914897d3882cecd7053db5fdbdc341f1da83"
-
-[[package]]
 name = "blit-cpu"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=9013914897d3882cecd7053db5fdbdc341f1da83#9013914897d3882cecd7053db5fdbdc341f1da83"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f12faf98dec2259ba3299c49e3c525df4d399428ea527baf3717a35f4e782667"
 dependencies = [
- "blit",
  "blit-gui",
- "blit-text",
+ "blit-ui",
  "blit-util",
  "fearless_simd",
  "kurbo",
@@ -249,28 +244,25 @@ dependencies = [
 [[package]]
 name = "blit-gui"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=9013914897d3882cecd7053db5fdbdc341f1da83#9013914897d3882cecd7053db5fdbdc341f1da83"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d5200e0a393bb0ff00d28beb087025f0a3d6508ad1e4cafb3fd099331c87161"
 dependencies = [
- "blit",
- "blit-text",
- "blit-util",
+ "blit-ui",
  "hashbrown 0.17.1",
  "libm",
- "rustc-hash",
 ]
 
 [[package]]
-name = "blit-text"
+name = "blit-ui"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=9013914897d3882cecd7053db5fdbdc341f1da83#9013914897d3882cecd7053db5fdbdc341f1da83"
-dependencies = [
- "blit",
-]
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96f93204bb17913025ea4c8ca7c7f7bcb9c17af0d4df186c9147a3878519f3ff"
 
 [[package]]
 name = "blit-util"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=9013914897d3882cecd7053db5fdbdc341f1da83#9013914897d3882cecd7053db5fdbdc341f1da83"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a12620f8e81fbae74b724490c442631ded39789e996c1da958f42489d7f279d3"
 dependencies = [
  "hashbrown 0.17.1",
 ]
@@ -278,9 +270,10 @@ dependencies = [
 [[package]]
 name = "blit-widget"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=9013914897d3882cecd7053db5fdbdc341f1da83#9013914897d3882cecd7053db5fdbdc341f1da83"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4a597ecff69678a4f8af09b4d4855550a9c465333e063c0a21bb23664271b94"
 dependencies = [
- "blit",
+ "blit-ui",
  "libm",
  "unicode-segmentation",
 ]
@@ -531,10 +524,9 @@ dependencies = [
  "bitcoin",
  "bitcoin_hashes 0.14.101",
  "bitcoin_hashes 1.1.0",
- "blit",
  "blit-cpu",
  "blit-gui",
- "blit-text",
+ "blit-ui",
  "blit-widget",
  "cortex-m",
  "cortex-m-rt",
@@ -1328,12 +1320,6 @@ dependencies = [
  "libc",
  "rustversion",
 ]
-
-[[package]]
-name = "rustc-hash"
-version = "2.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
 name = "rustc_version"

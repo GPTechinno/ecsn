@@ -243,10 +243,10 @@ Optional build-time settings:
   `version` messages; until then the display shows the peer's time and `version` carries the
   build's.
 
-The display is drawn with BLIT, taken by git from upstream,
-[nicoburniske/blit](https://github.com/nicoburniske/blit), pinned at a revision, built without
-`std`. Its glyphs are rendered at build time from the DejaVu fonts in the directory `ECSN_FONTS`,
-which the devenv sets.
+The display is drawn with [BLIT](https://github.com/nicoburniske/blit), from crates.io
+(`blit-ui`, `blit-gui`, `blit-cpu` and `blit-widget` 0.1), built without `std`. Its text system is
+the firmware's own: glyphs rendered at build time from the DejaVu fonts in the directory
+`ECSN_FONTS`, which the devenv sets.
 
 The peer must accept the board's connection: run utreexod with `--listen` on a LAN address, not
 `127.0.0.1`. LD1 (green) blinks while the firmware runs. LD2 (orange) is on while a bridge is
