@@ -4,29 +4,21 @@
 //! mean, its network address, the chain's validated tip, the emulation's pace
 //! and the RESET and SAVE LOGS buttons; the firmware's logs beside them, scrolled both ways.
 
-use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use blit::{
-    Animation, AnimationOptions, Axis, Constraints, NodeTarget, Place, PlaceCx, Point, Rect, Sides,
-    Size,
-};
-use blit_desktop::{Application, Config, DesktopContext, EventLoopProxy, Scope, cpu};
-use blit_gui::clip::BoundsClip;
+use blit::{Axis, Constraints, LogicalPoint, Place, PlaceCx, Point, Rect, Sides, Size};
+use blit_desktop::{Application, Config, DesktopContext, EventLoopProxy, TaskScope, cpu};
 use blit_gui::color::Color;
 use blit_gui::image::{Image, ImageData, ImageFormat, ImageHandle, ImagePixels, ImageSampling};
 use blit_gui::rectangle::Rectangle;
 use blit_gui::shadow::Shadow;
 use blit_gui::style::{Border, BorderRadius};
-use blit_gui::text::system::{FontStack, TextConfig, TextSystem};
 use blit_gui::text::{FontId, Text, TextStyle};
-use blit_gui_widgets::interact;
-use blit_gui_widgets::layout::{Align, Sizing, flex};
-use blit_gui_widgets::scroll::ScrollState;
-use blit_gui_widgets::scroll::area::ScrollArea;
-use blit_gui_widgets::scroll::uniform_list::UniformList;
-use blit_text::{Family, FontData};
+use blit_gui_widget::interact;
+use blit_gui_widget::layout::{Align, Sizing, flex};
+use blit_gui_widget::scroll::{Scroll, ScrollList, ScrollListState, ScrollState};
+use blit_text_parley::parley::{FontFamilyName, fontique::Blob};
 
 use crate::board::SCREEN;
 use crate::panel::Controller;
@@ -94,23 +86,6 @@ impl<C: blit::Context<Scalar = f32>> Place<C> for At {
     }
 }
 
-/// Places a node its parent's origin moved left by this much, at its own
-/// size: a log line scrolled sideways.
-struct Shift(f32);
-
-impl<C: blit::Context<Scalar = f32>> Place<C> for Shift {
-    fn place(&self, cx: &mut PlaceCx<'_, C>, target: Rect<f32>) -> Point<f32> {
-        cx.resolve(Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY)));
-        Point::new(target.x - self.0, target.y)
-    }
-}
-
-/// The sideways part of a scroll: across, or down for a wheel that only turns
-/// (with Shift, or over the sideways bar).
-fn sideways_delta(delta: Point<f32>) -> f32 {
-    if delta.x != 0.0 { delta.x } else { delta.y }
-}
-
 /// A lit LED on the photograph, centred on `centre`: a wide soft halo of its
 /// colour, a tighter bright one, and the lens itself almost white.
 fn glow<L: blit::Layout<Ctx>>(
@@ -119,29 +94,30 @@ fn glow<L: blit::Layout<Ctx>>(
     [r, g, b]: [u8; 3],
 ) {
     let (width, height) = PHOTO_LED;
+    let id = board.id();
     let at = || At {
         x: centre.0 - width / 2.0,
         y: centre.1 - height / 2.0,
         width,
         height,
     };
-    board.child().place(NodeTarget::Parent, at()).insert(
+    board.place(id, at()).insert(
         Shadow::new(Color::rgba(r, g, b, 0xb0))
             .blur(16.0)
             .spread(6.0)
-            .radius(BorderRadius::uniform(height)),
+            .radius(BorderRadius::all(height)),
     );
-    board.child().place(NodeTarget::Parent, at()).insert(
+    board.place(id, at()).insert(
         Shadow::new(Color::rgba(r, g, b, 0xe0))
             .blur(5.0)
             .spread(1.5)
-            .radius(BorderRadius::uniform(height / 2.0)),
+            .radius(BorderRadius::all(height / 2.0)),
     );
     let hot = |c: u8| c + ((255 - c) as f32 * 0.75) as u8;
-    board.child().place(NodeTarget::Parent, at()).insert(
+    board.place(id, at()).insert(
         Rectangle::new()
             .background(Color::rgb(hot(r), hot(g), hot(b)))
-            .radius(BorderRadius::uniform(height / 2.0)),
+            .radius(BorderRadius::all(height / 2.0)),
     );
 }
 
@@ -161,10 +137,12 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 struct App {
     snapshot: Arc<Mutex<Snapshot>>,
-    logs_scroll: ScrollState,
+    logs: ScrollListState,
     /// The logs' sideways scroll, the same for every line.
     logs_sideways: ScrollState,
+    /// Lines logged at the last frame, and whether the last line was in view.
     seen_logs: u64,
+    following: bool,
     /// The display's picture, and the screen generation it shows.
     screen: Option<(u64, ImageHandle)>,
     /// The board's photograph, if it decodes.
@@ -205,7 +183,7 @@ fn button(ui: Ui<'_>, label: &str) -> bool {
                 BACKGROUND
             })
             .border(Border::solid(1.5, ACCENT))
-            .radius(BorderRadius::uniform(6.0)),
+            .radius(BorderRadius::all(6.0)),
     );
     b.child()
         .insert(Text::new(label).style(TextStyle::new().size(14.0).color(TEXT)));
@@ -215,8 +193,9 @@ fn button(ui: Ui<'_>, label: &str) -> bool {
 impl Application for App {
     type Input = Wake;
     type Graphics = cpu::Backend;
+    type Context = Ctx;
 
-    fn new(proxy: EventLoopProxy<Wake>, _: Scope<Self>, ctx: &mut Ctx) -> Self {
+    fn new(proxy: EventLoopProxy<Wake>, _: TaskScope<Self>, ctx: &mut Ctx) -> Self {
         let photo = match decode_photo() {
             Ok((width, height, rgba)) => ctx
                 .create_image(ImageData::new(
@@ -245,9 +224,10 @@ impl Application for App {
         *SESSION.lock().unwrap() = Some(session);
         Self {
             snapshot,
-            logs_scroll: ScrollState::default(),
+            logs: ScrollListState::default(),
             logs_sideways: ScrollState::default(),
             seen_logs: 0,
+            following: true,
             screen: None,
             photo,
             actual_size: false,
@@ -332,7 +312,7 @@ impl Application for App {
                     Rectangle::new()
                         .background(GLASS)
                         .border(Border::solid(2.0, Color::rgb(0x2a, 0x2e, 0x36)))
-                        .radius(BorderRadius::uniform(10.0)),
+                        .radius(BorderRadius::all(10.0)),
                 );
                 let mut glass = bezel.child().item(
                     flex::item()
@@ -355,7 +335,7 @@ impl Application for App {
                 Rectangle::new()
                     .background(BOARD)
                     .border(Border::solid(2.0, Color::rgb(0x1f, 0x5e, 0x47)))
-                    .radius(BorderRadius::uniform(10.0)),
+                    .radius(BorderRadius::all(10.0)),
             );
             {
                 let mut about = board.child().layout(flex::column().gap(6.0));
@@ -408,7 +388,7 @@ impl Application for App {
                         .insert(
                             Rectangle::new()
                                 .background(key)
-                                .radius(BorderRadius::uniform(KEY_SIZE / 2.0)),
+                                .radius(BorderRadius::all(KEY_SIZE / 2.0)),
                         );
                     row.child().build(|ui: Ui<'_>| text(ui, label, 12.0, TEXT));
                     row.child()
@@ -446,129 +426,82 @@ impl Application for App {
             logs.insert(
                 Rectangle::new()
                     .background(PANEL)
-                    .radius(BorderRadius::uniform(8.0)),
+                    .radius(BorderRadius::all(8.0)),
             );
             logs.child()
                 .build(|ui: Ui<'_>| text(ui, "Firmware logs", 14.0, ACCENT));
             // follow new lines while the view is at the end
-            let scroll = &mut self.logs_scroll;
-            if snap.log_count != self.seen_logs
-                && scroll.offset >= scroll.maximum_offset() - LOG_LINE / 2.0
-            {
-                scroll.scroll_to(f32::MAX, Animation::default(), AnimationOptions::new());
+            let count = snap.logs.len();
+            if snap.log_count != self.seen_logs && self.following && count > 0 {
+                self.logs.jump_to(count - 1, 0.0);
             }
             self.seen_logs = snap.log_count;
-            // Sideways, every line moves by the same offset: the bar under
-            // the list (its thumb, its track, the wheel over it) moves it, and
-            // so does a sideways scroll, or the wheel with Shift, over a line.
+            // sideways, every line moves by the same offset: the bar under the
+            // list moves it
             let sideways = &mut self.logs_sideways;
             let shift = sideways.offset.clamp(0.0, sideways.maximum_offset());
-            let overflow = sideways.content_extent > sideways.viewport_extent + 0.5;
-            let swiped = Cell::new(0.0f32);
-            logs.child().item(flex::item().grow()).build(
-                UniformList::new(scroll, snap.logs.iter())
-                    .item_extent(LOG_LINE)
+            {
+                let mut viewport = logs.child().item(flex::item().grow()).clip(0.0).layout(());
+                let height = viewport.area().map_or(0.0, |area| area.height);
+                let mut rows = ScrollList::new(&mut self.logs)
+                    .count(count)
                     .scroll_speed(2.0)
-                    .scrollbar_thickness(BAR)
                     .minimum_thumb_extent(24.0)
-                    .clip(BoundsClip)
-                    .build_scrollbar(
-                        |ui: Ui<'_>, line: &String| {
-                            let mut ui = ui.layout(flex::row());
-                            let shifted = matches!(ui.input(), blit::Input::Scroll { modifiers, .. } if modifiers.shift());
-                            let swipe = if shifted {
-                                ui.interact(interact::scroll())
-                            } else {
-                                ui.interact(interact::scroll().axis(Axis::Horizontal))
-                            };
-                            swiped.set(swiped.get() + sideways_delta(swipe.delta));
-                            let color = if line.contains("ERROR") {
-                                Color::rgb(0xff, 0x6b, 0x6b)
-                            } else if line.contains("WARN") {
-                                Color::rgb(0xff, 0xc1, 0x4d)
-                            } else if line.contains(" emu: ") || line.contains(" net: ") {
-                                MUTED
-                            } else {
-                                TEXT
-                            };
-                            ui.child().place(NodeTarget::Parent, Shift(shift)).insert(
-                                Text::new(line)
-                                    .style(TextStyle::new().font(MONO).size(12.0).color(color)),
-                            );
-                        },
-                        |mut ui: Ui<'_>| {
-                            ui.insert(
-                                Rectangle::new()
-                                    .background(Color::rgb(0x1a, 0x1c, 0x22))
-                                    .radius(BorderRadius::uniform(3.0)),
-                            );
-                        },
-                        |mut ui: Ui<'_>, active: bool| {
-                            ui.insert(
-                                Rectangle::new()
-                                    .background(if active { ACCENT } else { MUTED })
-                                    .radius(BorderRadius::uniform(3.0)),
-                            );
-                        },
-                    ),
-            );
-            // The bar's content is the longest line, invisible: its width is
-            // what there is to scroll.
+                    .begin(viewport.child());
+                while let Some((index, row)) = rows.next() {
+                    let line = &snap.logs[index];
+                    let color = if line.contains("ERROR") {
+                        Color::rgb(0xff, 0x6b, 0x6b)
+                    } else if line.contains("WARN") {
+                        Color::rgb(0xff, 0xc1, 0x4d)
+                    } else if line.contains(" emu: ") || line.contains(" net: ") {
+                        MUTED
+                    } else {
+                        TEXT
+                    };
+                    let mut row = row.constrain(Constraints {
+                        min: Size::new(0.0, LOG_LINE),
+                        max: Size::new(f32::INFINITY, LOG_LINE),
+                    });
+                    row.insert(
+                        Text::new(line)
+                            .style(TextStyle::new().font(MONO).size(12.0).color(color))
+                            .offset(LogicalPoint::new(shift, 0.0)),
+                    );
+                }
+                rows.scrollbar(track, thumb);
+                // the list builds rows beyond the view: whether the last line is in view
+                // comes from the view's position
+                let (first, within) = self.logs.position();
+                self.following =
+                    first as f32 * LOG_LINE + within + height >= (count as f32 - 0.5) * LOG_LINE;
+            }
+            // the bar's content is the longest line, invisible: its width is
+            // what there is to scroll
             let longest = snap
                 .logs
                 .iter()
                 .max_by_key(|line| line.chars().count())
                 .map_or("", String::as_str);
-            let sideways = &mut self.logs_sideways;
-            let mut bar = logs
-                .child()
-                .item(flex::item().height(Sizing::fixed(BAR + 2.0)))
-                .layout(flex::column());
-            let wheel = bar.interact(interact::scroll());
-            swiped.set(swiped.get() + sideways_delta(wheel.delta));
-            bar.child().build(
-                ScrollArea::new(sideways)
-                    .axis(Axis::Horizontal)
-                    .scroll_speed(2.0)
-                    .scrollbar_thickness(BAR)
-                    .minimum_thumb_extent(24.0)
-                    .build_scrollbar(
-                        |mut ui: Ui<'_>| {
-                            ui.insert(
-                                Text::new(longest).style(
-                                    TextStyle::new()
-                                        .font(MONO)
-                                        .size(12.0)
-                                        .color(Color::rgba(0, 0, 0, 0)),
-                                ),
-                            );
-                        },
-                        |mut ui: Ui<'_>| {
-                            if overflow {
-                                ui.insert(
-                                    Rectangle::new()
-                                        .background(Color::rgb(0x1a, 0x1c, 0x22))
-                                        .radius(BorderRadius::uniform(3.0)),
-                                );
-                            }
-                        },
-                        |mut ui: Ui<'_>, active: bool| {
-                            if overflow {
-                                ui.insert(
-                                    Rectangle::new()
-                                        .background(if active { ACCENT } else { MUTED })
-                                        .radius(BorderRadius::uniform(3.0)),
-                                );
-                            }
-                        },
-                    ),
-            );
-            drop(bar);
-            let swiped = swiped.get();
-            if swiped != 0.0 {
-                sideways.offset =
-                    (sideways.offset + 2.0 * swiped).clamp(0.0, sideways.maximum_offset());
-            }
+            Scroll::new(&mut self.logs_sideways)
+                .axis(Axis::Horizontal)
+                .scroll_speed(2.0)
+                .minimum_thumb_extent(24.0)
+                .begin(
+                    logs.child()
+                        .item(flex::item().height(Sizing::fixed(BAR + 2.0))),
+                )
+                .content(|mut ui: Ui<'_>| {
+                    ui.insert(
+                        Text::new(longest).style(
+                            TextStyle::new()
+                                .font(MONO)
+                                .size(12.0)
+                                .color(Color::rgba(0, 0, 0, 0)),
+                        ),
+                    );
+                })
+                .scrollbar(track, thumb);
         }
         if let Some(session) = SESSION.lock().unwrap().as_ref() {
             if reset {
@@ -581,29 +514,49 @@ impl Application for App {
     }
 }
 
+/// The families of the font `data`, registered in `text`.
+fn families(
+    text: &mut blit_text_parley::Backend,
+    data: &'static [u8],
+) -> Vec<FontFamilyName<'static>> {
+    let collection = &mut text.fonts.collection;
+    let fonts = collection.register_fonts(Blob::new(Arc::new(data.to_vec())), None);
+    let mut names = Vec::new();
+    for (id, _) in fonts {
+        if let Some(name) = collection.family_name(id) {
+            names.push(FontFamilyName::Named(name.to_owned().into()));
+        }
+    }
+    names
+}
+
+fn track(ui: Ui<'_>) {
+    let mut ui = ui.constrain(Constraints {
+        min: Size::uniform(BAR),
+        max: Size::uniform(f32::INFINITY),
+    });
+    ui.insert(
+        Rectangle::new()
+            .background(Color::rgb(0x1a, 0x1c, 0x22))
+            .radius(BorderRadius::all(3.0)),
+    );
+}
+
+fn thumb(ui: Ui<'_>, active: bool) {
+    ui.layout(()).child().insert(
+        Rectangle::new()
+            .background(if active { ACCENT } else { MUTED })
+            .radius(BorderRadius::all(3.0)),
+    );
+}
+
 /// Opens the window with the board running `elf`, and stops the board, which
 /// saves its flash image, when the window closes.
 pub fn run(elf: Vec<u8>, qspi: Option<PathBuf>, panel: Controller, host_sha: bool) {
-    let text = TextSystem::new(
-        TextConfig {
-            fonts: vec![
-                FontStack {
-                    id: FontId::default(),
-                    families: vec![Family::embedded([FontData::Shared(FONT.to_vec().into())])],
-                },
-                FontStack {
-                    id: MONO,
-                    families: vec![Family::embedded([FontData::Shared(
-                        FONT_MONO.to_vec().into(),
-                    )])],
-                },
-            ],
-            text_cache_capacity: 1024 * 1024,
-            layout_cache_capacity: 2 * 1024 * 1024,
-        },
-        blit_text_parley::Backend::new(),
-    )
-    .expect("text system");
+    let mut text = blit_text_parley::Backend::default();
+    let sans = families(&mut text, FONT);
+    let mono = families(&mut text, FONT_MONO);
+    let text = text.font(FontId::default(), sans).font(MONO, mono);
     let graphics = cpu::Backend::new(text, cpu::Config::default());
     *HANDOFF.lock().unwrap() = Some(Launch {
         elf,
@@ -615,7 +568,7 @@ pub fn run(elf: Vec<u8>, qspi: Option<PathBuf>, panel: Controller, host_sha: boo
         title: "STM32H747I-DISCO emulator".into(),
         width: (PHOTO_SIZE.0 + SIDE_WIDTH + 3.0 * GAP) as u32,
         height: 930,
-        graphics,
+        context: DesktopContext::new(graphics),
     })
     .expect("window");
     if let Some(session) = SESSION.lock().unwrap().take() {

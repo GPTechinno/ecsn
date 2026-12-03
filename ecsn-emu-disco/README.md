@@ -37,7 +37,7 @@ and says where in the logs.
 
 ## Running
 
-Its own workspace and devenv (nightly Rust for BLIT, the fonts, the Wayland libraries). Build the
+Its own workspace and devenv (stable Rust, the fonts, the Wayland libraries). Build the
 firmware with its peer first (see `../README.md` for the build variables), then:
 
 ```sh

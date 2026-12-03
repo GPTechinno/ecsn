@@ -22,7 +22,7 @@ feature.
 | `ecsn-regtest` | fills a regtest node with blocks spending outputs of earlier blocks and of their own |
 | `ecsn-mempool` | records the transactions and blocks the network relays, raw, with their time |
 | `ecsn-replay` | replays such a recording as a mempool on the board's heap (its TLSF allocator, 32-bit, 32 MiB), built for `wasm32-wasip1`, to measure how the heap gets cut up |
-| `ecsn-emu-disco` | the STM32H747I-DISCO emulated (`emulator/stm32h7-rax` with the board around it), to run and debug the firmware: a BLIT window or headless. Its own workspace, built from its directory with BLIT's nightly Rust |
+| `ecsn-emu-disco` | the STM32H747I-DISCO emulated (`emulator/stm32h7-rax` with the board around it), to run and debug the firmware: a BLIT window or headless. Its own workspace, built from its directory |
 | `ecsn-firmware` (`firmware/`) | the node on an STM32H747I-DISCO (Cortex-M7): embassy, Ethernet with DHCP, the 32 MB SDRAM as the heap, the chain on the 128 MB QSPI flash. Its own workspace, built from its directory |
 
 `floresta-chain` comes by git from the `perf-header-sync` branch of the fork
@@ -310,7 +310,7 @@ that many seconds, and for the whole run at the end, `--trace` prints the PC and
 every millisecond, `--mmio-trace start:end` every peripheral access in a range. Ctrl-C (or SIGTERM)
 ends a headless run as `--seconds` does: the statistics, the profile, the QSPI image saved.
 `ECSN_LOG=debug DEFMT_LOG=debug` at the firmware's build gives the node's debug logs. Its devenv
-(nightly Rust from `rust-toolchain.toml`, the fonts, the Wayland libraries) is its own.
+(stable Rust from `rust-toolchain.toml`, the fonts, the Wayland libraries) is its own.
 
 ## Status
 
