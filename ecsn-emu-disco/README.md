@@ -25,7 +25,7 @@ and says where in the logs.
 - 32 MB SDRAM at `0xD000_0000`.
 - Two MT25QL512 in dual-flash mode, 128 MB: the chain store. The flash is kept in a file across
   runs, so a run resumes the chain the last one left, as the board does after a reboot.
-- The LAN8742A on MDIO, and a network behind it: [esp32s3-rax](https://github.com/GPTechinno/esp32s3-rax)'s
+- The LAN8742A on MDIO, and a network behind it: [emu-net](https://github.com/GPTechinno/emu-net)'s
   router, with DHCP (the board gets 10.0.2.15), DNS to the host's resolver, and NAT for TCP and UDP
   through host sockets; the gateway 10.0.2.2 is the host's 127.0.0.1.
 - The display on the DSI link: an OTM8009A, or an NT35510 (`--panel nt35510`), showing what the

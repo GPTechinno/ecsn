@@ -9,8 +9,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use esp32s3_rax::machine::TICK_HZ;
-use esp32s3_rax::net::nat::{Router, RouterConfig};
+use emu_net::TICK_HZ;
+use emu_net::nat::{Router, RouterConfig};
 use stm32h7_rax::devices::ltdc::Frame;
 use stm32h7_rax::devices::rcc::{RESET_IWDG1, RESET_SOFTWARE};
 use stm32h7_rax::rax::isa::arm::common::cpu::ArmCpu;

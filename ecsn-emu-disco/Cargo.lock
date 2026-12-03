@@ -9,17 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "aes"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
-dependencies = [
- "cfg-if",
- "cipher",
- "cpufeatures",
-]
-
-[[package]]
 name = "ahash"
 version = "0.8.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -455,16 +444,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cipher"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
-dependencies = [
- "crypto-common",
- "inout",
-]
-
-[[package]]
 name = "clap"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -742,7 +721,6 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer",
  "crypto-common",
- "subtle",
 ]
 
 [[package]]
@@ -814,12 +792,20 @@ dependencies = [
  "clap",
  "ctrlc",
  "defmt-decoder",
- "esp32s3-rax",
+ "emu-net",
  "goblin",
  "png",
  "rustc-demangle",
  "sha2",
  "stm32h7-rax",
+]
+
+[[package]]
+name = "emu-net"
+version = "0.1.0"
+source = "git+https://github.com/GPTechinno/emu-net?branch=main#e50f2810f7edffddeef0fc2f11b4068a1e3954e9"
+dependencies = [
+ "smoltcp",
 ]
 
 [[package]]
@@ -850,22 +836,6 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "esp32s3-rax"
-version = "0.1.0"
-source = "git+https://github.com/GPTechinno/esp32s3-rax?branch=main#73878aabe74d77d7a657748f83aec6870e5da976"
-dependencies = [
- "aes",
- "clap",
- "goblin",
- "hmac",
- "pbkdf2",
- "rax 0.1.0 (git+https://github.com/Georges760/rax?branch=feat%2Fxtensa-esp32s3)",
- "sha1",
- "sha2",
- "smoltcp",
 ]
 
 [[package]]
@@ -1120,15 +1090,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "befe65164a090041cdf6e0d21a0ec3198d856fbfe2b76e324a073e790bb49f8c"
 
 [[package]]
-name = "hmac"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
-dependencies = [
- "digest",
-]
-
-[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1289,15 +1250,6 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown",
-]
-
-[[package]]
-name = "inout"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
-dependencies = [
- "generic-array",
 ]
 
 [[package]]
@@ -2026,16 +1978,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pbkdf2"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
-dependencies = [
- "digest",
- "hmac",
-]
-
-[[package]]
 name = "peg"
 version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2205,31 +2147,6 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 name = "rax"
 version = "0.1.0"
 source = "git+https://github.com/Georges760/rax?branch=feat%2Fcortex-m-blocks#e40d2d2672b0c901c41fb9372e4b90884e086a2e"
-dependencies = [
- "bitflags 2.13.2",
- "clap",
- "ctrlc",
- "getrandom",
- "goblin",
- "libc",
- "linux-loader",
- "roxmltree",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.21",
- "toml",
- "tracing",
- "tracing-subscriber",
- "uklad",
- "vm-memory",
- "zstd",
-]
-
-[[package]]
-name = "rax"
-version = "0.1.0"
-source = "git+https://github.com/Georges760/rax?branch=feat%2Fxtensa-esp32s3#e395fe44df3795f29113914e4041cd294781fccf"
 dependencies = [
  "bitflags 2.13.2",
  "clap",
@@ -2491,17 +2408,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha1"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
-dependencies = [
- "cfg-if",
- "cpufeatures",
- "digest",
-]
-
-[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2659,7 +2565,7 @@ version = "0.1.0"
 source = "git+https://github.com/GPTechinno/stm32h7-rax?branch=main#e54fcc68e45c8d842bd326d6519251f4388144ed"
 dependencies = [
  "goblin",
- "rax 0.1.0 (git+https://github.com/Georges760/rax?branch=feat%2Fcortex-m-blocks)",
+ "rax",
 ]
 
 [[package]]
@@ -2673,12 +2579,6 @@ name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
-
-[[package]]
-name = "subtle"
-version = "2.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swash"
