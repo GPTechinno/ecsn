@@ -127,7 +127,7 @@ impl Visit for Line<'_> {
 /// The ring, as the coordinator's source of lines.
 pub struct Remote;
 
-impl ecsn::punch_client::Logs for Remote {
+impl ecsn::coordinator::Logs for Remote {
     fn drain(&self, out: &mut Vec<u8>, max: usize) {
         critical_section::with(|cs| {
             let mut ring = RING.borrow_ref_mut(cs);

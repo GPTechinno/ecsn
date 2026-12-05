@@ -18,6 +18,8 @@ rustreexo.workspace = true
 embedded-io-async.workspace = true
 embassy-futures.workspace = true
 bip324.workspace = true
+# the hole-punching coordinator's protocol: its messages, Noise, STUN and WebSocket framing
+hpc-protocol = { git = "https://github.com/GPTechinno/hole-punching-coordinator", rev = "68a60dbe1084683fb7366ede527f87e503f9ddc3" }
 # the v2 transport's key exchange: a context on the heap
 secp256k1 = { version = "0.29", default-features = false, features = ["alloc"] }
 tracing.workspace = true

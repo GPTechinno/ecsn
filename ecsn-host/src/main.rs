@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::Network;
 use clap::Parser;
+use ecsn::coordinator::{self, Coordinator};
 use ecsn::node::{Clock, Config, Dialer, Node, Resolver, Role, Source, PUNCH_RETRY};
 use ecsn::p2p::{default_port, Connection};
 use ecsn::punch::{Identity, Partners};
@@ -94,22 +95,34 @@ struct Args {
     /// (created if missing); its public key is logged at the start
     #[arg(long, value_name = "FILE")]
     key: Option<PathBuf>,
-    /// With `--key`: a partner's public key (x-only, hex), linked with through a bridge that
-    /// coordinates hole punching; repeat for several
-    #[arg(long = "partner", value_name = "KEY", requires = "key")]
+    /// With `--key`: a partner's public key (x-only, hex), linked with by hole punching through
+    /// `--coordinator`; repeat for several
+    #[arg(long = "partner", value_name = "KEY", requires_all = ["key", "coordinator"])]
     partners: Vec<String>,
-    /// Run no node, only a hole-punching client (`ecsn::punch_client`) toward the one
-    /// `--partner`, through the coordinator at this address (`ecsn-rendezvous`, or castor with
-    /// `--rendezvous`), to try hole punching
-    #[arg(long, value_name = "HOST:PORT", requires = "key")]
+    /// The hole-punching coordinator of the partner links, a WebSocket URL
+    /// (`ws://host[:port]/v1/ecsn`), with `--coordinator-key` and `--enrollment`
+    #[arg(long, value_name = "URL", requires_all = ["coordinator_key", "enrollment"])]
     coordinator: Option<String>,
-    /// With `--coordinator`: the local address its connections go from, when the route would pick
-    /// another (to reach a coordinator in a container with the address the partner sees)
-    #[arg(long, value_name = "IP", requires = "coordinator")]
+    /// The coordinator's public key on its network (its `/v1/<network>/key`), 64 hex digits
+    #[arg(long, value_name = "HEX")]
+    coordinator_key: Option<String>,
+    /// The network owner's signature of `--show-noise-key` (`hpc enroll`), 128 hex digits
+    #[arg(long, value_name = "HEX")]
+    enrollment: Option<String>,
+    /// Run no node, only the hole-punching client toward the `--partner`s, to try hole punching
+    #[arg(long, requires = "coordinator")]
+    punch_only: bool,
+    /// With `--punch-only`: the local address its connections go from, when the route would pick
+    /// another
+    #[arg(long, value_name = "IP", requires = "punch_only")]
     bind: Option<std::net::IpAddr>,
     /// Print the public key of `--key` (the file created if missing) and exit
     #[arg(long, requires = "key")]
     show_key: bool,
+    /// Print the key toward the coordinator of `--key` (X25519, which the network's owner
+    /// enrolls) and exit
+    #[arg(long, requires = "key")]
+    show_noise_key: bool,
 }
 
 /// The most bytes of a saved address book.
@@ -244,6 +257,14 @@ impl Clock for TokioClock {
     async fn sleep(&self, seconds: u64) {
         tokio::time::sleep(Duration::from_secs(seconds)).await;
     }
+
+    fn now_ms(&self) -> u64 {
+        self.0.elapsed().as_millis() as u64
+    }
+
+    async fn sleep_ms(&self, ms: u64) {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
 }
 
 /// The system's resolver.
@@ -276,10 +297,15 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
-    if let (true, Some(path)) = (args.show_key, &args.key) {
+    if let (true, Some(path)) = (args.show_key || args.show_noise_key, &args.key) {
         return match load_key(path) {
             Ok(identity) => {
-                println!("{}", identity.key().as_hex());
+                if args.show_key {
+                    println!("{}", identity.key().as_hex());
+                }
+                if args.show_noise_key {
+                    println!("{}", identity.noise_key().as_hex());
+                }
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -288,8 +314,8 @@ async fn main() -> ExitCode {
             }
         };
     }
-    if let Some(coordinator) = &args.coordinator {
-        return punch_client(&args, coordinator).await;
+    if args.punch_only {
+        return punch_client(&args).await;
     }
     if let Some(mib) = args.heap_limit {
         HEAP.set_limit(mib << 20);
@@ -382,17 +408,19 @@ async fn run<S: ChainStore>(args: &Args, store: S, config: Config) -> ExitCode {
             }
         };
         info!("node key {}", identity.key().as_hex());
-        let mut keys = Vec::new();
-        for partner in &args.partners {
-            match <[u8; 32]>::from_hex(partner) {
-                Ok(key) => keys.push(key),
-                Err(e) => {
-                    eprintln!("--partner {partner}: {e}");
-                    return ExitCode::FAILURE;
-                }
-            }
+        if let Some(coordinator) = coordinator_of(args) {
+            let Some(coordinator) = coordinator else {
+                return ExitCode::FAILURE;
+            };
+            let Some(keys) = partner_keys(args) else {
+                return ExitCode::FAILURE;
+            };
+            node.set_partners(Partners {
+                identity,
+                keys,
+                coordinator,
+            });
         }
-        node.set_partners(Partners { identity, keys });
     }
 
     if args.follow {
@@ -511,19 +539,59 @@ async fn follow<S: ChainStore>(args: &Args, node: &Node<S>, peer: &str) -> ExitC
             info!("{line}");
         }
     };
-    let mut partner_dialer = TcpDialer::default();
+    // the coordinator's WebSocket, the STUN connection a punch goes from, the punched one
+    let (mut to_coordinator, mut to_stun, mut to_partner) = Default::default();
+    let mut partner_resolver = SystemResolver;
     tokio::join!(
         join_all(slots),
         node.discover(&mut resolver, &clock),
-        node.run_partners(&mut partner_dialer, &clock),
+        node.run_partners::<TcpDialer, TcpDialer, TcpDialer, _, _>(
+            &mut to_coordinator,
+            &mut to_stun,
+            &mut to_partner,
+            &mut partner_resolver,
+            &clock,
+            None
+        ),
         report
     );
     ExitCode::SUCCESS
 }
 
-/// The hole-punching client alone, toward the one `--partner` through `coordinator`.
-async fn punch_client(args: &Args, coordinator: &str) -> ExitCode {
+/// The coordinator of `--coordinator`, `--coordinator-key` and `--enrollment`: `None` without
+/// one, `Some(None)` (said on stderr) if they do not parse.
+fn coordinator_of(args: &Args) -> Option<Option<Coordinator>> {
+    let url = args.coordinator.as_deref()?;
+    let key = args.coordinator_key.as_deref().unwrap_or_default();
+    let enrollment = args.enrollment.as_deref().unwrap_or_default();
+    match Coordinator::parse(url, key, enrollment) {
+        Ok(coordinator) => Some(Some(coordinator)),
+        Err(e) => {
+            eprintln!("--coordinator {url}: {e}");
+            Some(None)
+        }
+    }
+}
+
+/// The keys of `--partner` (said on stderr if one does not parse).
+fn partner_keys(args: &Args) -> Option<Vec<[u8; 32]>> {
+    let mut keys = Vec::new();
+    for partner in &args.partners {
+        match <[u8; 32]>::from_hex(partner) {
+            Ok(key) => keys.push(key),
+            Err(e) => {
+                eprintln!("--partner {partner}: {e}");
+                return None;
+            }
+        }
+    }
+    Some(keys)
+}
+
+/// The hole-punching client alone, toward the `--partner`s through `--coordinator`.
+async fn punch_client(args: &Args) -> ExitCode {
     let Some(path) = &args.key else {
+        eprintln!("--punch-only: --key");
         return ExitCode::FAILURE;
     };
     let identity = match load_key(path) {
@@ -533,45 +601,42 @@ async fn punch_client(args: &Args, coordinator: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let partner = match args.partners.as_slice() {
-        [partner] => match <[u8; 32]>::from_hex(partner) {
-            Ok(key) => key,
-            Err(e) => {
-                eprintln!("--partner {partner}: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
-        _ => {
-            eprintln!("--coordinator: one --partner");
-            return ExitCode::FAILURE;
-        }
+    let (Some(Some(coordinator)), Some(partners)) = (coordinator_of(args), partner_keys(args))
+    else {
+        return ExitCode::FAILURE;
     };
-    let address = match tokio::net::lookup_host(coordinator)
-        .await
-        .map(|mut a| a.next())
-    {
-        Ok(Some(address)) => address,
-        _ => {
-            eprintln!("--coordinator {coordinator}: no address");
-            return ExitCode::FAILURE;
-        }
-    };
-    info!("node key {}", identity.key().as_hex());
-    let client = ecsn::punch_client::Client {
-        coordinator: address,
+    if partners.is_empty() {
+        eprintln!("--punch-only: a --partner at least");
+        return ExitCode::FAILURE;
+    }
+    info!(
+        "node key {}, toward the coordinator {}",
+        identity.key().as_hex(),
+        identity.noise_key().as_hex()
+    );
+    let client = coordinator::Client {
+        coordinator: &coordinator,
         network: args.network,
         identity: &identity,
-        partner,
+        partners: &partners,
         user_agent: concat!("/ecsn-host:", env!("CARGO_PKG_VERSION"), "/"),
+        services: 0,
+        height: &|| 0,
+        ready: &|| true,
         // its log is on its own terminal
         logs: None,
     };
-    let mut dialer = TcpDialer { from: args.bind };
+    let dialer = TcpDialer { from: args.bind };
     let clock = TokioClock(Instant::now());
     client
-        .run(&mut dialer.clone(), &mut dialer, &clock, &|state| {
-            info!("punch client: {state:?}")
-        })
+        .run(
+            &mut dialer.clone(),
+            &mut dialer.clone(),
+            &mut dialer.clone(),
+            &mut SystemResolver,
+            &clock,
+            &|state| info!("punch client: {state:?}"),
+        )
         .await
 }
 

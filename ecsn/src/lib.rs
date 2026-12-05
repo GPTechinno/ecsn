@@ -13,22 +13,22 @@
 //! - [`sha512`]: SHA-512's compression unrolled by 8 rounds, for the accumulator's hashes on the
 //!   board.
 //! - [`sntp`]: the time of day from an SNTP server, for a board with no clock.
-//! - [`punch`]: links between partners behind NATs, punched through with the bridge as the
-//!   coordinator.
-//! - [`punch_client`]: a client of a hole-punching coordinator on its own, without the node, to
-//!   try hole punching behind real NATs.
+//! - [`punch`]: the keys of links between partners behind NATs: slots, `punchauth`.
+//! - [`coordinator`]: a client of a hole-punching coordinator (a Cloudflare Worker, over a
+//!   WebSocket with Noise), which links with partners by TCP hole punching, for the node or on
+//!   its own.
 
 #![no_std]
 
 extern crate alloc;
 
 pub mod addrbook;
+pub mod coordinator;
 pub mod flash;
 pub mod mempool;
 pub mod node;
 pub mod p2p;
 pub mod punch;
-pub mod punch_client;
 pub mod scripts;
 pub mod sha512;
 pub mod sntp;

@@ -12,9 +12,8 @@
 #   just emu signet --volatile           extra options go to the emulator
 #   just build-fw                        the mainnet firmware alone
 #   just flash signet                    on a board, through its ST-LINK (probe-rs)
-#   just rendezvous                      the hole-punching coordinator for a server
 #   just punch-test f767                 the hole-punching test on a NUCLEO board
-#   just punch-pair 203.0.113.5:8335     both NUCLEO boards for a test away, then just punch-flash h743
+#   just punch-pair                      both NUCLEO boards for a test away, then just punch-flash h743
 #   just punch-netns same                hole punching through Linux NATs in namespaces
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
@@ -59,14 +58,21 @@ flash network="mainnet":
     eval "$({{ just_executable() }} env {{ network }})"
     devenv shell -- bash -c 'cd firmware && CARGO_TARGET_DIR=target/{{ network }} cargo run --release'
 
-# ecsn-rendezvous, the hole-punching coordinator, as a static x86_64 binary for a server.
-rendezvous:
-    devenv shell -- cargo zigbuild --release --target x86_64-unknown-linux-musl -p ecsn-rendezvous
-    @echo target/x86_64-unknown-linux-musl/release/ecsn-rendezvous
+# The hole-punching coordinator's own deployment (a Cloudflare Worker): its WebSocket for the
+# network `ecsn`, plain for the boards, and its owner's key, which enrolls our nodes.
+coordinator := "ws://hole-punching-coordinator.nebula-miner.workers.dev/v1/ecsn"
+owner := env_var("HOME") / ".config/hpc/ecsn.owner"
+
+# `hpc`, the coordinator's tool (keys, enrollments, a local coordinator and STUN server), built
+# by its flake into target/hpc.
+[private]
+hpc:
+    @[ -x target/hpc/bin/hpc ] || nix build github:GPTechinno/hole-punching-coordinator --out-link target/hpc
 
 # The hole-punching test on a NUCLEO-144 board through its ST-LINK: `board` h743 (NUCLEO-H743ZI2)
 # or f767 (NUCLEO-F767ZI), or disco on the emulated STM32H747I-DISCO (in its window);
-# PUNCH_COORDINATOR, PUNCH_SECRET and PUNCH_PARTNER in the environment.
+# PUNCH_COORDINATOR, PUNCH_COORDINATOR_KEY, PUNCH_ENROLLMENT, PUNCH_SECRET and PUNCH_PARTNER in the
+# environment.
 punch-test board="h743":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -86,24 +92,28 @@ punch-test board="h743":
     fi
 
 # The two boards of a hole-punching test away from here, each behind its own NAT, against the
-# coordinator `coordinator` (host:port, an address since no one reads a board's DNS failures): a
-# key each in punch-test/keys (made once, kept out of git), the NUCLEO-H743ZI2 built with its own
-# and the NUCLEO-F767ZI's public key, the F767 the reverse. `just punch-flash` then writes each.
-punch-pair coordinator:
+# coordinator (`coordinator`, a ws:// URL): a key each in punch-test/keys (made once, kept out of
+# git), enrolled with the network owner's key `owner`, the NUCLEO-H743ZI2 built with its own and
+# the NUCLEO-F767ZI's public key, the F767 the reverse. `just punch-flash` then writes each.
+punch-pair coordinator=coordinator owner=owner: hpc
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p punch-test/keys
+    key=$(curl -sf "$(echo '{{ coordinator }}' | sed 's|^ws://|http://|')/key")
     devenv shell -- bash -euo pipefail -c '
         cargo build -q -p ecsn-host
         h743=$(target/debug/ecsn-host --key punch-test/keys/h743.key --show-key)
         f767=$(target/debug/ecsn-host --key punch-test/keys/f767.key --show-key)
         for board in h743 f767; do
             if [ $board = h743 ]; then partner=$f767; else partner=$h743; fi
-            (cd punch-test && PUNCH_COORDINATOR={{ coordinator }} PUNCH_PARTNER=$partner \
+            noise=$(target/debug/ecsn-host --key punch-test/keys/$board.key --show-noise-key)
+            enrollment=$(target/hpc/bin/hpc enroll --owner {{ owner }} --network ecsn $noise)
+            (cd punch-test && PUNCH_COORDINATOR={{ coordinator }} PUNCH_COORDINATOR_KEY='"$key"' \
+                PUNCH_ENROLLMENT=$enrollment PUNCH_PARTNER=$partner \
                 PUNCH_SECRET=$(cat keys/$board.key) \
                 cargo build --release --no-default-features --features $board --target-dir target/$board)
         done
-        echo "h743 $h743, f767 $f767, coordinator {{ coordinator }}"'
+        echo "h743 $h743, f767 $f767, coordinator {{ coordinator }} ('"$key"')"'
 
 # Writes the firmware `just punch-pair` built for `board` (h743 or f767) into it and starts it,
 # without staying attached: the board runs as it will at a friend's, its log on the coordinator.
@@ -118,7 +128,8 @@ punch-flash board:
     elf=punch-test/target/{{ board }}/thumbv7em-none-eabihf/release/ecsn-punch-test
     devenv shell -- bash -c "probe-rs download --chip $chip $elf && probe-rs reset --chip $chip"
 
-# Hole punching between two `ecsn-host` behind real Linux NATs in network namespaces, without root:
-# `mode` two (a NAT each) or same (one NAT), for `seconds`.
-punch-netns mode="two" seconds="35":
-    devenv shell -- bash -c 'cargo build -p ecsn-host -p ecsn-rendezvous && ecsn-rendezvous/netns-test.sh {{ mode }} {{ seconds }}'
+# Hole punching between two `ecsn-host` behind real Linux NATs in network namespaces, without root,
+# through a coordinator of their own (`hpc serve`): `mode` two (a NAT each) or same (one NAT), for
+# `seconds`.
+punch-netns mode="two" seconds="35": hpc
+    devenv shell -- bash -c 'cargo build -p ecsn-host && HPC=target/hpc/bin/hpc punch-test/netns-test.sh {{ mode }} {{ seconds }}'

@@ -1,32 +1,37 @@
-//! Hole punching between two NUCLEO-144 boards behind real NATs: `ecsn::punch_client` over
+//! Hole punching between two NUCLEO-144 boards behind real NATs: `ecsn::coordinator` over
 //! embassy-net on a NUCLEO-H743ZI2 (`h743`, the default) or a NUCLEO-F767ZI (`f767`), through
-//! an `ecsn-rendezvous` coordinator on a server. Each board gets an address by DHCP, connects to
-//! the coordinator, registers its slot toward its partner, and the one whose key sorts first asks
-//! for the other: the coordinator tells both to punch, and they link. Each reports the outcome to
-//! the coordinator, whose log shows it.
+//! the hole-punching coordinator (a Cloudflare Worker, or `hpc serve`). Each board gets an address
+//! by DHCP, opens the coordinator's WebSocket and authenticates with Noise, registers its slot
+//! toward its partner, and the one whose key sorts first asks for the other: each learns its
+//! public port from a STUN server, the coordinator tells both when to punch, and they link. Each
+//! reports the outcome to the coordinator, whose log shows it.
 //!
 //! Set at build time:
-//! - `PUNCH_COORDINATOR`: the coordinator, `host:port` (a name resolved by DNS, or an address);
+//! - `PUNCH_COORDINATOR`: the coordinator's WebSocket, `ws://host[:port]/v1/ecsn` (a name resolved
+//!   by DNS, or an address);
+//! - `PUNCH_COORDINATOR_KEY`: its key on the network (`/v1/ecsn/key`), 64 hex digits;
+//! - `PUNCH_ENROLLMENT`: the network owner's signature of this board's key toward the coordinator
+//!   (`ecsn-host --show-noise-key`, then `hpc enroll`), 128 hex digits;
 //! - `PUNCH_SECRET`: this board's secret key, 64 hex digits (a key file of `ecsn-host`'s);
 //! - `PUNCH_PARTNER`: the other board's public key (x-only), 64 hex digits;
-//! - `PUNCH_NETWORK`: the magic of the v2 transport and the slots, `bitcoin` by default (as the
-//!   coordinator's `--network`).
+//! - `PUNCH_NETWORK`: the magic of the v2 transport and the slots, `bitcoin` by default (the
+//!   partner's).
 //!
 //! LEDs: red while connecting to the coordinator, the middle one (yellow on the H743, blue on the
 //! F767) once registered, green while linked with the partner.
 //!
 //! With nothing but power and a network (a board at a friend's, no debugger), its log goes to the
-//! coordinator, whose own log shows it under the target `board`: the log is kept in a ring of
-//! 8 KiB while the coordinator is not reached, then sent (`punchlog`). It opens with what reset
+//! coordinator, whose own log shows it under the board's connection: the log is kept in a ring of
+//! 8 KiB while the coordinator is not reached, then sent (`log`). It opens with what reset
 //! the board and, after a panic, the panic's message, kept in RAM through the reset that follows
 //! (with a debugger attached the panic stops there instead). A watchdog resets a board that hangs
 //! for 20 s (not on the DISCO).
 //!
 //! `just punch-test h743` or `just punch-test f767` builds it and runs it through the board's
 //! ST-LINK; `just punch-test disco` (`disco`, the STM32H747I-DISCO) runs it on `ecsn-emu-disco`,
-//! whose router proxies its connections through the host; `ecsn-host --key FILE --show-key` makes a key pair. The other end can be
-//! `ecsn-host --coordinator` on a computer instead of a second board. For a test away from here,
-//! `just punch-pair host:port` builds both boards against the coordinator with a key each (kept in
+//! whose router proxies its connections through the host; `ecsn-host --key FILE --show-key` makes a
+//! key pair. The other end can be `ecsn-host --punch-only` on a computer instead of a second board.
+//! For a test away from here, `just punch-pair` builds both boards against the coordinator with a key each (kept in
 //! `keys/`), and `just punch-flash h743` or `just punch-flash f767` writes each into its board.
 
 #![no_std]
@@ -42,15 +47,14 @@ use core::fmt::Write;
 use core::mem::MaybeUninit;
 use core::net::{IpAddr, SocketAddr};
 use core::ptr::addr_of_mut;
-use core::str::FromStr;
 
 use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::Network;
 use defmt::unwrap;
 use defmt_rtt as _;
-use ecsn::node::{Clock, Dialer};
+use ecsn::coordinator::{Client, Coordinator, State};
+use ecsn::node::{Clock, Dialer, Resolver};
 use ecsn::punch::Identity;
-use ecsn::punch_client::{Client, State};
 use embassy_executor::Spawner;
 use embassy_futures::select::{select3, Either3};
 use embassy_net::dns::DnsQueryType;
@@ -81,7 +85,15 @@ const USER_AGENT: &str = "/ecsn-punch-test:STM32H747I-DISCO/";
 
 const COORDINATOR: &str = env!(
     "PUNCH_COORDINATOR",
-    "set PUNCH_COORDINATOR to the coordinator, host:port"
+    "set PUNCH_COORDINATOR to the coordinator's WebSocket, ws://host[:port]/v1/ecsn"
+);
+const COORDINATOR_KEY: &str = env!(
+    "PUNCH_COORDINATOR_KEY",
+    "set PUNCH_COORDINATOR_KEY to the coordinator's key, 64 hex digits"
+);
+const ENROLLMENT: &str = env!(
+    "PUNCH_ENROLLMENT",
+    "set PUNCH_ENROLLMENT to this board's enrollment, 128 hex digits"
 );
 const SECRET: &str = env!(
     "PUNCH_SECRET",
@@ -334,6 +346,14 @@ impl Clock for BoardClock {
     async fn sleep(&self, seconds: u64) {
         Timer::after_secs(seconds).await;
     }
+
+    fn now_ms(&self) -> u64 {
+        Instant::now().as_millis()
+    }
+
+    async fn sleep_ms(&self, ms: u64) {
+        Timer::after_millis(ms).await;
+    }
 }
 
 fn endpoint(addr: SocketAddr) -> Option<IpEndpoint> {
@@ -441,28 +461,29 @@ impl Dialer for NetDialer {
     }
 }
 
-/// The coordinator's address: `PUNCH_COORDINATOR` as an address, or its name resolved.
-async fn coordinator(stack: Stack<'static>) -> SocketAddr {
-    if let Ok(addr) = SocketAddr::from_str(COORDINATOR) {
-        return addr;
-    }
-    let (host, port) = unwrap!(COORDINATOR.rsplit_once(':'), "PUNCH_COORDINATOR: host:port");
-    let port: u16 = unwrap!(port.parse().ok(), "PUNCH_COORDINATOR: a port");
-    loop {
-        match stack.dns_query(host, DnsQueryType::A).await {
-            Ok(addresses) if !addresses.is_empty() => {
-                let IpAddress::Ipv4(ip) = addresses[0];
-                return SocketAddr::new(IpAddr::V4(ip), port);
-            }
-            _ => {
-                warn!("{host}: not resolved");
-                Timer::after_secs(5).await;
+/// Names resolved by the stack's DNS client, its IPv4 addresses only.
+struct NetResolver(Stack<'static>);
+
+impl Resolver for NetResolver {
+    async fn resolve(&mut self, name: &str) -> alloc::vec::Vec<IpAddr> {
+        match self.0.dns_query(name, DnsQueryType::A).await {
+            Ok(addresses) => addresses
+                .iter()
+                .map(|address| {
+                    let IpAddress::Ipv4(ip) = *address;
+                    IpAddr::V4(ip)
+                })
+                .collect(),
+            Err(_) => {
+                warn!("{name}: not resolved");
+                alloc::vec::Vec::new()
             }
         }
     }
 }
 
 #[embassy_executor::main]
+
 async fn main(spawner: Spawner) {
     #[cfg(not(feature = "disco"))]
     let p = embassy_stm32::init(config());
@@ -593,30 +614,46 @@ async fn main(spawner: Spawner) {
         _ => Network::Bitcoin,
     };
     info!("key {}, partner {PARTNER}", identity.key().as_hex());
-    let coordinator = coordinator(stack).await;
-    info!("coordinator {coordinator}");
+    let coordinator = unwrap!(
+        Coordinator::parse(COORDINATOR, COORDINATOR_KEY, ENROLLMENT).ok(),
+        "PUNCH_COORDINATOR, PUNCH_COORDINATOR_KEY or PUNCH_ENROLLMENT"
+    );
+    info!(
+        "coordinator {}, our key toward it {}",
+        coordinator.url,
+        identity.noise_key().as_hex()
+    );
 
-    static BUFFERS: StaticCell<[[[u8; BUFFER]; 4]; 2]> = StaticCell::new();
-    let [to_coordinator, to_partner] = BUFFERS.init([[[0; BUFFER]; 4]; 2]);
-    let mut to_coordinator = NetDialer {
+    // the coordinator's WebSocket, the STUN connection a punch goes from, the punched one
+    static BUFFERS: StaticCell<[[[u8; BUFFER]; 4]; 3]> = StaticCell::new();
+    let [to_coordinator, to_stun, to_partner] = BUFFERS.init([[[0; BUFFER]; 4]; 3]);
+    let dialer = |buffers| NetDialer {
         stack,
         rng,
-        buffers: to_coordinator,
+        buffers,
     };
-    let mut to_partner = NetDialer {
-        stack,
-        rng,
-        buffers: to_partner,
-    };
+    let (mut to_coordinator, mut to_stun, mut to_partner) =
+        (dialer(to_coordinator), dialer(to_stun), dialer(to_partner));
+    let partners = [partner];
     let client = Client {
-        coordinator,
+        coordinator: &coordinator,
         network,
         identity: &identity,
-        partner,
+        partners: &partners,
         user_agent: USER_AGENT,
+        services: 0,
+        height: &|| 0,
+        ready: &|| true,
         logs: Some(&log::Remote),
     };
     client
-        .run(&mut to_coordinator, &mut to_partner, &BoardClock, &show)
+        .run(
+            &mut to_coordinator,
+            &mut to_stun,
+            &mut to_partner,
+            &mut NetResolver(stack),
+            &BoardClock,
+            &show,
+        )
         .await
 }

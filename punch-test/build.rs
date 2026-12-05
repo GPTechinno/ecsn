@@ -7,6 +7,8 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=-Tdefmt.x");
     for var in [
         "PUNCH_COORDINATOR",
+        "PUNCH_COORDINATOR_KEY",
+        "PUNCH_ENROLLMENT",
         "PUNCH_SECRET",
         "PUNCH_PARTNER",
         "PUNCH_NETWORK",

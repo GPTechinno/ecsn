@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["ecsn", "ecsn-consensus", "ecsn-host", "ecsn-regtest", "ecsn-mempool", "ecsn-replay", "ecsn-rendezvous"]
+members = ["ecsn", "ecsn-consensus", "ecsn-host", "ecsn-regtest", "ecsn-mempool", "ecsn-replay"]
 # The firmware targets thumbv7em-none-eabihf with its own profile, runner and lockfile (see
 # firmware/.cargo/config.toml), so it is built from its own directory, outside of this host workspace;
 # bench, its benchmarks for a NUCLEO-H743ZI2 or the emulated board, the same.
