@@ -55,6 +55,8 @@ mod gui;
 mod heap;
 mod log;
 mod mpu;
+// the RAM store's build does not bring the QSPI flash up
+#[cfg_attr(ram_store, allow(dead_code))]
 mod qspi;
 mod screen;
 mod sdram;
@@ -73,7 +75,10 @@ use core::net::Ipv4Addr;
 use defmt::{info, unwrap, warn, Debug2Format};
 use display::Display;
 use ecsn::node::{Clock, Config, Dialer, Node, Phase, Resolver, Role, Source};
-use ecsn::store::{FlashChainStore, MemChainStore};
+#[cfg(not(ram_store))]
+use ecsn::store::FlashChainStore;
+#[cfg(ram_store)]
+use ecsn::store::MemChainStore;
 use embassy_executor::Spawner;
 
 use ecsn::sntp;
@@ -115,7 +120,6 @@ const PEER: &str = env!(
 );
 const NETWORK: Option<&str> = option_env!("ECSN_NETWORK");
 const ASSUME_UTREEXO: bool = option_env!("ECSN_ASSUME_UTREEXO").is_some();
-const RAM_STORE: bool = option_env!("ECSN_RAM_STORE").is_some();
 const BLOCKS_IN_FLIGHT: Option<&str> = option_env!("ECSN_BLOCKS_IN_FLIGHT");
 const V1: bool = option_env!("ECSN_V1").is_some();
 const V1_BRIDGE: bool = option_env!("ECSN_V1_BRIDGE").is_some();
@@ -515,63 +519,71 @@ async fn main(spawner: Spawner) {
         connected,
         watchdog,
     };
-    if RAM_STORE {
+    // one store built in, by `cfg` (set by the build script): a node generic over its store is
+    // compiled once per store it may run on
+    #[cfg(ram_store)]
+    {
         info!("chain store: RAM");
         follow(MemChainStore::new(), None, None, config, link, screen).await
     }
 
-    static QSPI: StaticCell<RefCell<qspi::QspiFlash>> = StaticCell::new();
-    let flash = match qspi::QspiFlash::new(
-        p.QUADSPI, p.PB2, p.PG6, p.PD11, p.PF9, p.PF7, p.PF6, p.PH2, p.PH3, p.PG9, p.PG14,
-    ) {
-        Ok(flash) => qspi::SharedFlash(QSPI.init(RefCell::new(flash))),
-        Err(e) => defmt::panic!("QSPI flash: {}", e),
-    };
-    info!("QSPI flash: mounting the chain store (formatting a flash without one takes minutes)");
-    // a store of another network is formatted for this one: say so first
-    let other = match FlashChainStore::stored_network(&flash) {
-        Ok(Some(stored)) if stored != network => Some(stored),
-        _ => None,
-    };
-    let other_line;
-    let details: [&str; 2] = match other {
-        Some(stored) => {
-            warn!(
-                "QSPI flash: it holds a chain of {}, formatted now for {}",
-                defmt::Display2Format(&stored),
-                defmt::Display2Format(&network)
-            );
-            other_line = format!("the flash holds a chain of {stored}:");
-            [
-                other_line.as_str(),
-                "formatted for this network, a few minutes",
-            ]
+    #[cfg(not(ram_store))]
+    {
+        static QSPI: StaticCell<RefCell<qspi::QspiFlash>> = StaticCell::new();
+        let flash = match qspi::QspiFlash::new(
+            p.QUADSPI, p.PB2, p.PG6, p.PD11, p.PF9, p.PF7, p.PF6, p.PH2, p.PH3, p.PG9, p.PG14,
+        ) {
+            Ok(flash) => qspi::SharedFlash(QSPI.init(RefCell::new(flash))),
+            Err(e) => defmt::panic!("QSPI flash: {}", e),
+        };
+        info!(
+            "QSPI flash: mounting the chain store (formatting a flash without one takes minutes)"
+        );
+        // a store of another network is formatted for this one: say so first
+        let other = match FlashChainStore::stored_network(&flash) {
+            Ok(Some(stored)) if stored != network => Some(stored),
+            _ => None,
+        };
+        let other_line;
+        let details: [&str; 2] = match other {
+            Some(stored) => {
+                warn!(
+                    "QSPI flash: it holds a chain of {}, formatted now for {}",
+                    defmt::Display2Format(&stored),
+                    defmt::Display2Format(&network)
+                );
+                other_line = format!("the flash holds a chain of {stored}:");
+                [
+                    other_line.as_str(),
+                    "formatted for this network, a few minutes",
+                ]
+            }
+            None => ["a flash without one is formatted first:", "a few minutes"],
+        };
+        show_step(&mut screen, "Mounting the chain store", &details).await;
+        let store = match FlashChainStore::mount(flash, network, true) {
+            Ok((store, formatted)) => {
+                info!(
+                    "QSPI flash: {=str}, {=u32} headers stored, room for {=u32}",
+                    if formatted { "formatted" } else { "mounted" },
+                    store.records(),
+                    store.layout().records
+                );
+                store
+            }
+            Err(e) => defmt::panic!("QSPI flash: {}", Debug2Format(&e)),
+        };
+        let capacity = store.layout().records;
+        // the address book in the erase blocks the store leaves after its records
+        let book = store
+            .layout()
+            .spare()
+            .map(|(at, len)| Book { flash, at, len });
+        if book.is_none() {
+            warn!("QSPI flash: no room for the address book, not saved");
         }
-        None => ["a flash without one is formatted first:", "a few minutes"],
-    };
-    show_step(&mut screen, "Mounting the chain store", &details).await;
-    let store = match FlashChainStore::mount(flash, network, true) {
-        Ok((store, formatted)) => {
-            info!(
-                "QSPI flash: {=str}, {=u32} headers stored, room for {=u32}",
-                if formatted { "formatted" } else { "mounted" },
-                store.records(),
-                store.layout().records
-            );
-            store
-        }
-        Err(e) => defmt::panic!("QSPI flash: {}", Debug2Format(&e)),
-    };
-    let capacity = store.layout().records;
-    // the address book in the erase blocks the store leaves after its records
-    let book = store
-        .layout()
-        .spare()
-        .map(|(at, len)| Book { flash, at, len });
-    if book.is_none() {
-        warn!("QSPI flash: no room for the address book, not saved");
+        follow(store, Some(capacity), book, config, link, screen).await
     }
-    follow(store, Some(capacity), book, config, link, screen).await
 }
 
 /// Where the address book is saved: erase blocks of the QSPI flash the chain store leaves.

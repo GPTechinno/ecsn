@@ -545,6 +545,7 @@ dependencies = [
  "fontdue",
  "panic-probe",
  "rlsf",
+ "secp256k1",
  "smoltcp",
  "static_cell",
  "stm32-fmc",

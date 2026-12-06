@@ -28,6 +28,12 @@ const FACES: &[(&str, u8, &[u16], &str)] = &[
 fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let scripts = env::var_os("CARGO_FEATURE_SCRIPTS").is_some();
+    // the chain store built in: the RAM one with `ECSN_RAM_STORE`, else the QSPI flash's
+    println!("cargo::rustc-check-cfg=cfg(ram_store)");
+    println!("cargo:rerun-if-env-changed=ECSN_RAM_STORE");
+    if env::var_os("ECSN_RAM_STORE").is_some() {
+        println!("cargo:rustc-cfg=ram_store");
+    }
     // `memory.x` only in OUT_DIR: the linker would take one beside the manifest first
     let memory = fs::read_to_string("memory.x.in").expect("memory.x.in");
     let memory = if scripts {
@@ -104,7 +110,8 @@ fn cxx_runtime() {
 }
 
 /// Renders the faces into `glyphs.rs` (the faces and glyph metrics) and `coverage.bin` (the
-/// glyphs' coverage, row by row, one byte a pixel).
+/// glyphs' coverage, row by row, four bits a pixel, the first of two in the low half; each glyph
+/// from a byte of its own).
 fn glyphs(out: &std::path::Path) {
     println!("cargo:rerun-if-env-changed=ECSN_FONTS");
     let dir = PathBuf::from(env::var("ECSN_FONTS").expect(
@@ -129,16 +136,33 @@ fn glyphs(out: &std::path::Path) {
             chars.sort_unstable();
             for ch in chars {
                 let (metrics, bitmap) = font.rasterize(ch, px);
+                assert!(
+                    ch.is_ascii(),
+                    "{file}: {ch:?} is not ASCII, which a glyph's `ch` holds"
+                );
+                let advance = (metrics.advance_width * 64.0).round();
+                assert!(
+                    (0.0..65536.0).contains(&advance),
+                    "{file} {px}: {ch:?}'s advance"
+                );
                 // fontdue's ymin is the bitmap's bottom above the baseline; `top` points down
                 let top = -(metrics.ymin + metrics.height as i32);
                 writeln!(
                     glyphs,
-                    "    Glyph {{ ch: {}, advance: {:?}, left: {}, top: {top}, width: {}, height: {}, offset: {} }},",
-                    ch as u32, metrics.advance_width, metrics.xmin, metrics.width, metrics.height,
+                    "    Glyph {{ ch: {}, advance: {}, left: {}, top: {top}, width: {}, height: {}, offset: {} }},",
+                    ch as u32, advance as u16, i8::try_from(metrics.xmin).expect("left"),
+                    u8::try_from(metrics.width).expect("width"),
+                    u8::try_from(metrics.height).expect("height"),
                     coverage.len()
                 )
                 .unwrap();
-                coverage.extend_from_slice(&bitmap);
+                // 16 levels of coverage, two pixels a byte
+                let level = |c: u8| (u16::from(c) * 15 + 127) / 255;
+                for pair in bitmap.chunks(2) {
+                    let low = level(pair[0]);
+                    let high = pair.get(1).map_or(0, |&c| level(c));
+                    coverage.push((low | high << 4) as u8);
+                }
                 count += 1;
             }
             writeln!(

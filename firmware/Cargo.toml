@@ -45,6 +45,11 @@ rlsf = { version = "0.2.3", features = ["unstable"] }
 critical-section = "1.2"
 static_cell = "2.1"
 
+# the v2 transport's key exchange (through `ecsn` and `bip324`): libsecp256k1's small tables
+# (`lowmemory`: 32 KiB of flash less for the generator's, a key made a little slower once a
+# connection), not the 1 MiB a signature check would bring with the default window
+secp256k1 = { version = "0.29", default-features = false, features = ["alloc", "lowmemory"] }
+
 cortex-m = { version = "0.7.7", features = ["inline-asm", "critical-section-single-core"] }
 cortex-m-rt = { version = "0.7.7", features = ["paint-stack"] }
 defmt = "1.0"

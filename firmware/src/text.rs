@@ -31,16 +31,35 @@ pub struct Face {
     pub glyphs: Range<usize>,
 }
 
-/// A glyph's metrics: its coverage is `COVERAGE[offset..offset + width * height]`.
+/// A glyph's metrics: its coverage is `COVERAGE[offset..]`, four bits a pixel (see
+/// [`Glyph::coverage`]). Twelve bytes, for the 900-odd glyphs in flash.
 pub struct Glyph {
-    pub ch: u32,
-    pub advance: f32,
+    pub offset: u32,
+    /// The pen's advance, in 64ths of a pixel.
+    pub advance: u16,
+    /// Its character, ASCII.
+    pub ch: u8,
     /// The bitmap's top left from the pen on the baseline, pixels, `top` pointing down.
-    pub left: i32,
-    pub top: i32,
-    pub width: usize,
-    pub height: usize,
-    pub offset: usize,
+    pub left: i8,
+    pub top: i8,
+    pub width: u8,
+    pub height: u8,
+}
+
+impl Glyph {
+    /// The pen's advance, pixels.
+    fn advance(&self) -> f32 {
+        f32::from(self.advance) / 64.0
+    }
+
+    /// Its coverage, one byte a pixel: each 4-bit level times 17 (0 to 255).
+    fn coverage(&self) -> Vec<u8> {
+        let pixels = usize::from(self.width) * usize::from(self.height);
+        let packed = &COVERAGE[self.offset as usize..][..pixels.div_ceil(2)];
+        (0..pixels)
+            .map(|i| (packed[i / 2] >> (i % 2 * 4) & 0x0f) * 17)
+            .collect()
+    }
 }
 
 include!(concat!(env!("OUT_DIR"), "/glyphs.rs"));
@@ -83,7 +102,7 @@ impl Face {
     fn glyph(&self, ch: u32) -> Option<&'static Glyph> {
         let glyphs = &GLYPHS[self.glyphs.clone()];
         glyphs
-            .binary_search_by_key(&ch, |g| g.ch)
+            .binary_search_by_key(&ch, |g| u32::from(g.ch))
             .ok()
             .map(|i| &glyphs[i])
     }
@@ -196,13 +215,13 @@ impl Run {
                 let line = widths.len();
                 glyphs.push(Laid {
                     face: *face,
-                    ch: glyph.ch,
+                    ch: u32::from(glyph.ch),
                     x,
                     y: line as f32 * self.line_height + self.ascent,
                     span: span as u32,
                     line,
                 });
-                x += glyph.advance;
+                x += glyph.advance();
             }
         }
         if widths.len() < max_lines {
@@ -372,15 +391,14 @@ impl TextSystem for Engine {
         };
         GlyphImage {
             metrics: GlyphMetrics {
-                width: glyph.width as u16,
-                height: glyph.height as u16,
-                left: glyph.left as i16,
-                top: glyph.top as i16,
+                width: u16::from(glyph.width),
+                height: u16::from(glyph.height),
+                left: i16::from(glyph.left),
+                top: i16::from(glyph.top),
             },
             format: GlyphFormat::Alpha8,
-            pixels: Cow::Borrowed(
-                &COVERAGE[glyph.offset..glyph.offset + glyph.width * glyph.height],
-            ),
+            // unpacked once: the renderer keeps the images it rasterized
+            pixels: Cow::Owned(glyph.coverage()),
         }
     }
 
