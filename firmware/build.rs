@@ -35,16 +35,7 @@ fn main() {
         println!("cargo:rustc-cfg=ram_store");
     }
     // `memory.x` only in OUT_DIR: the linker would take one beside the manifest first
-    let memory = fs::read_to_string("memory.x.in").expect("memory.x.in");
-    let memory = if scripts {
-        // bank 2 too, the Cortex-M4's: bank 1 holds the firmware without the script interpreter
-        let bank1 = "LENGTH = 1024K /* bank 1 */";
-        assert!(memory.contains(bank1), "memory.x: FLASH {bank1}");
-        memory.replace(bank1, "LENGTH = 2048K /* banks 1 and 2 */")
-    } else {
-        memory
-    };
-    fs::write(out.join("memory.x"), memory).expect("memory.x");
+    fs::copy("memory.x.in", out.join("memory.x")).expect("memory.x");
     println!("cargo:rustc-link-search={}", out.display());
     println!("cargo:rerun-if-changed=memory.x.in");
     println!("cargo:rerun-if-changed=cxx.x");

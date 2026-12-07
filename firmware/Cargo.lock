@@ -108,7 +108,7 @@ dependencies = [
 [[package]]
 name = "bitcoin-consensus-encoding"
 version = "1.1.0"
-source = "git+https://github.com/GPTechinno/rust-bitcoin?branch=hashes-1.1-sha512-extern#296b33ad9bdaf6a9aa8f6dc516a494f1a964eb74"
+source = "git+https://github.com/GPTechinno/rust-bitcoin?branch=hashes-1.1-sha512-extern#afdfb925895a3ef7388dc4150631e179b7f7e323"
 dependencies = [
  "bitcoin-internals 0.6.0 (git+https://github.com/GPTechinno/rust-bitcoin?branch=hashes-1.1-sha512-extern)",
 ]
@@ -139,7 +139,7 @@ checksum = "d573f4cf32996a8dce612e4348cece65a241f1882ed594047c9ba348e8869fa5"
 [[package]]
 name = "bitcoin-internals"
 version = "0.6.0"
-source = "git+https://github.com/GPTechinno/rust-bitcoin?branch=hashes-1.1-sha512-extern#296b33ad9bdaf6a9aa8f6dc516a494f1a964eb74"
+source = "git+https://github.com/GPTechinno/rust-bitcoin?branch=hashes-1.1-sha512-extern#afdfb925895a3ef7388dc4150631e179b7f7e323"
 
 [[package]]
 name = "bitcoin-internals"
@@ -150,7 +150,7 @@ checksum = "e8bea3a9f0cfece4564e37cb49a38cc245ca5184719e50d7d0dda3268722c4e2"
 [[package]]
 name = "bitcoin-io"
 version = "0.1.101"
-source = "git+https://github.com/GPTechinno/rust-bitcoin?branch=hashes-sha256-extern#2d1c93d7fe2d43066220cedbbd6d32fa9950eed7"
+source = "git+https://github.com/GPTechinno/rust-bitcoin?branch=hashes-sha256-extern#ebd5e49ceb495640b9fea31059349f6bac3a1166"
 dependencies = [
  "bitcoin-consensus-encoding 1.3.0",
 ]
@@ -178,7 +178,7 @@ dependencies = [
 [[package]]
 name = "bitcoin_hashes"
 version = "0.14.101"
-source = "git+https://github.com/GPTechinno/rust-bitcoin?branch=hashes-sha256-extern#2d1c93d7fe2d43066220cedbbd6d32fa9950eed7"
+source = "git+https://github.com/GPTechinno/rust-bitcoin?branch=hashes-sha256-extern#ebd5e49ceb495640b9fea31059349f6bac3a1166"
 dependencies = [
  "bitcoin-io 0.1.101",
  "hex-conservative 0.2.3",
@@ -193,7 +193,7 @@ checksum = "7e5d09f16329cd545d7e6008b2c6b2af3a90bc678cf41ac3d2f6755943301b16"
 [[package]]
 name = "bitcoin_hashes"
 version = "1.1.0"
-source = "git+https://github.com/GPTechinno/rust-bitcoin?branch=hashes-1.1-sha512-extern#296b33ad9bdaf6a9aa8f6dc516a494f1a964eb74"
+source = "git+https://github.com/GPTechinno/rust-bitcoin?branch=hashes-1.1-sha512-extern#afdfb925895a3ef7388dc4150631e179b7f7e323"
 dependencies = [
  "bitcoin-consensus-encoding 1.1.0",
  "bitcoin-internals 0.6.0 (git+https://github.com/GPTechinno/rust-bitcoin?branch=hashes-1.1-sha512-extern)",

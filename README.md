@@ -66,9 +66,8 @@ from `firmware/`). It links Arm's C++ runtime (libstdc++ and libsupc++ nano, new
 the C++ static constructors at the start (the Taproot hashers among them; cortex-m-rt runs none),
 and keeps the exception tables the interpreter unwinds with: a copy of cortex-m-rt's `link.x`
 without its discard of them (`link-cxx.x`), `cxx.x` placing them, and PC-relative type references
-in them (`--target2=rel`). The firmware then takes 1.1 MB of flash: both banks (`memory.x.in`, 2 MB
-with the feature), the Cortex-M4's bank 2 included, which on a real DISCO means keeping the M4 from
-booting (its option bytes).
+in them (`--target2=rel`). The firmware then takes 1,034,900 bytes of flash on mainnet (767,656
+without the feature): it still fits bank 1, the Cortex-M7's, with 13 kB to spare.
 
 ## Environment
 
