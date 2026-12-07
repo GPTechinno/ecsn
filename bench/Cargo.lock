@@ -173,7 +173,7 @@ dependencies = [
 [[package]]
 name = "bitcoinconsensus"
 version = "0.106.0+26.0"
-source = "git+https://github.com/GPTechinno/rust-bitcoinconsensus?branch=verify-transaction#70851f1dfcf53b6a21d0e8130da10ba35ea4ee85"
+source = "git+https://github.com/GPTechinno/rust-bitcoinconsensus?branch=verify-transaction#45beb739b4d4ca2bd1bed7c554a4dcb967854c62"
 dependencies = [
  "cc",
 ]

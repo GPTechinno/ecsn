@@ -15,5 +15,5 @@ target = "thumbv7em-none-eabihf"
 DEFMT_LOG = "info"
 # the script interpreter's signature tables and libsecp256k1's ARMv7 assembly (the `scripts`
 # feature), as the firmware's; set them in the environment to try others
-BITCOINCONSENSUS_ECMULT_WINDOW_SIZE = "12"
+BITCOINCONSENSUS_ECMULT_WINDOW_SIZE = "10"
 BITCOINCONSENSUS_ARM_ASM = "1"

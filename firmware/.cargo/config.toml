@@ -12,9 +12,9 @@ target = "thumbv7em-none-eabihf"
 
 [env]
 DEFMT_LOG = "info"
-# the script interpreter's signature tables (the `scripts` feature): 128 KiB at a window of 12, where
-# the default 15 takes 1 MiB of flash; 5 % off each signature check against 8 KiB at 8
-BITCOINCONSENSUS_ECMULT_WINDOW_SIZE = "12"
+# the script interpreter's signature tables (the `scripts` feature): 32 KiB at a window of 10, where
+# the default 15 takes 1 MiB of flash; 12 takes 128 KiB for each signature check 2 % faster
+BITCOINCONSENSUS_ECMULT_WINDOW_SIZE = "10"
 # libsecp256k1's ARMv7 assembly for its field's multiplication and squaring (the fork's
 # `verify-transaction` from `45beb73`): a fifth off each signature check
 BITCOINCONSENSUS_ARM_ASM = "1"
