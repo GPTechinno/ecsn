@@ -596,6 +596,9 @@ struct Book {
 /// How often the address book is saved, when it changed: an erase of its block each time.
 const BOOK_EVERY: Duration = Duration::from_secs(1800);
 
+/// How often the mempool's numbers are logged, with a mempool.
+const MEMPOOL_LOG_EVERY: Duration = Duration::from_secs(60);
+
 /// The network side of the node: the stack, the peer, what the `version` message needs, the
 /// first SNTP cookie, LD2, and the watchdog the guard arms.
 struct Link {
@@ -879,8 +882,26 @@ async fn follow<S: ChainStore>(
         let mut stack_peak = 0;
         let mut last = Instant::now();
         let mut book_saved = (node.book_changes(), Instant::now());
+        let mut mempool_logged = Instant::now();
         loop {
             Timer::after(GUARD_PERIOD).await;
+            // the mempool: what it holds, what came, each minute
+            if node.config().mempool > 0 && mempool_logged.elapsed() >= MEMPOOL_LOG_EVERY {
+                mempool_logged = Instant::now();
+                let status = node.status();
+                let m = status.mempool;
+                info!(
+                    "mempool: {=usize} tx ({=usize} kB of {=usize} kB, {=u64} sat of fees, from {=u64} sat/kvB), {=usize} orphans, {=u32} taken, {=u32} refused",
+                    m.transactions,
+                    m.bytes / 1000,
+                    node.config().mempool / 1000,
+                    m.fees,
+                    m.min_rate,
+                    m.orphans,
+                    status.taken,
+                    status.refused
+                );
+            }
             // the address book, every half hour if it changed
             if let Some(b) = &mut book {
                 let changes = node.book_changes();
