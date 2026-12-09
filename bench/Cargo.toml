@@ -3,7 +3,7 @@ name = "ecsn-bench"
 description = "The costs of ECSN's work on a Cortex-M7, in core cycles: on a NUCLEO-H743ZI2 (`nucleo`, the default) or the emulated STM32H747I-DISCO (`disco`)"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 authors = ["Georges Palauqui <g.palauqui@gptechinno.com>"]
 publish = false
 

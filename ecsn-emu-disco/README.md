@@ -66,5 +66,5 @@ image saved.
 
 ## Licence
 
-MIT or Apache-2.0. The board's photograph (`assets/stm32h747i-disco.avif`, and the PNG made from it)
+GPL-3.0-or-later, as the repository. The board's photograph (`assets/stm32h747i-disco.avif`, and the PNG made from it)
 is STMicroelectronics', from its product page.

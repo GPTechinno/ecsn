@@ -3,7 +3,7 @@ name = "ecsn-punch-test"
 description = "Hole punching between two NUCLEO-144 boards behind real NATs: `ecsn::coordinator` on a NUCLEO-H743ZI2 (`h743`, the default) or a NUCLEO-F767ZI (`f767`), through the hole-punching coordinator"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 authors = ["Georges Palauqui <g.palauqui@gptechinno.com>"]
 publish = false
 

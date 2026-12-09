@@ -346,3 +346,8 @@ ends a headless run as `--seconds` does: the statistics, the profile, the QSPI i
   reset during the header sync forcing a reindex of the whole chain, and a header sync idling
   between batches (now pipelined, 5 times faster on the board). Its display works there too, with
   either controller.
+
+## Licence
+
+Licensed under the GNU General Public License, version 3 or (at your option) any later version
+(`GPL-3.0-or-later`); see `LICENSE`.
